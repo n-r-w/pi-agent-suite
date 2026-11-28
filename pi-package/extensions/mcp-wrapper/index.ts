@@ -1,10 +1,27 @@
+import { env as processEnv } from "node:process";
+import type {
+	AgentToolResult,
+	AgentToolUpdateCallback,
+} from "@earendil-works/pi-agent-core";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
 	ExtensionContext,
+	ExtensionToolContext,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition.ts";
+import type { BackgroundStartInfo } from "../../shared/background-tasks/contracts.ts";
+import {
+	getBackgroundTaskCoordinator,
+	notifySessionShutdown,
+} from "../../shared/background-tasks/coordinator.ts";
+import {
+	formatBackgroundCallbackPayload,
+	runWithBackgroundSupport,
+} from "../../shared/background-tasks/runner.ts";
+import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
+import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
 import {
 	registerPackageTool,
 	registerPackageToolPresentation,
@@ -29,6 +46,7 @@ import {
 } from "./metadata-cache.ts";
 import { renderMcpToolCall, renderMcpToolResult } from "./rendering.ts";
 import { mapMcpToolResult } from "./result-mapper.ts";
+import { adaptMcpInputSchemaWithBackground } from "./schema-adapter.ts";
 import { createSdkMcpClient } from "./sdk-client-factory.ts";
 import {
 	buildPiToolCatalog,
@@ -61,6 +79,7 @@ interface McpWrapperDependencies {
 	readonly createManager?: McpManagerFactory;
 	readonly loadCache?: () => Promise<McpWrapperMetadataCache | null>;
 	readonly saveCache?: (cache: McpWrapperMetadataCache) => Promise<void>;
+	readonly env?: NodeJS.ProcessEnv | undefined;
 }
 
 /** Registers cached MCP tools during extension loading so restored history can use their renderers. */
@@ -68,12 +87,13 @@ export default async function mcpWrapper(
 	pi: ExtensionAPI,
 	dependencies: McpWrapperDependencies = {},
 ): Promise<void> {
+	const runtimeEnv = dependencies.env ?? processEnv;
 	const readConfig = dependencies.readConfig ?? readMcpWrapperConfig;
 	const loadCache = dependencies.loadCache ?? loadMcpWrapperCache;
 	const saveCache = dependencies.saveCache ?? saveMcpWrapperCache;
 	const createManager =
 		dependencies.createManager ?? createDefaultMcpClientManager;
-	const registeredToolDefinitions = new Map<string, ToolDefinition>();
+	const registeredToolDefinitions = new Map<string, RegisteredMcpToolEntry>();
 	const toolsetRuntime = getToolsetRuntime(pi);
 	const state: McpRuntimeState = {
 		activeManager: undefined,
@@ -96,6 +116,7 @@ export default async function mcpWrapper(
 
 	const preloadedStatePromise = preloadCachedTools({
 		pi,
+		runtimeEnv,
 		readConfig,
 		loadCache,
 		getActiveManager: () => state.activeManager,
@@ -105,6 +126,7 @@ export default async function mcpWrapper(
 	});
 	registerMcpSessionLifecycleHandlers({
 		pi,
+		runtimeEnv,
 		state,
 		preloadedStatePromise,
 		readConfig,
@@ -115,6 +137,11 @@ export default async function mcpWrapper(
 		toolsetRuntime,
 	});
 	await preloadedStatePromise;
+}
+
+interface RegisteredMcpToolEntry {
+	readonly definition: ToolDefinition;
+	readonly includeBackgroundParams: boolean;
 }
 
 interface SessionStartContextLike {
@@ -128,6 +155,7 @@ interface SessionStartContextLike {
 
 interface HandleSessionStartOptions {
 	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
 	readonly ctx: SessionStartContextLike;
 	readonly readConfig: () => Promise<McpWrapperConfigResult>;
 	readonly createManager: McpManagerFactory;
@@ -136,7 +164,7 @@ interface HandleSessionStartOptions {
 	readonly loadCache: () => Promise<McpWrapperMetadataCache | null>;
 	readonly saveCache: (cache: McpWrapperMetadataCache) => Promise<void>;
 	readonly getMetadataWriteGeneration: () => number;
-	readonly registeredToolDefinitions: Map<string, ToolDefinition>;
+	readonly registeredToolDefinitions: Map<string, RegisteredMcpToolEntry>;
 	readonly toolsetRuntime: ToolsetRuntime;
 	readonly state: McpRuntimeState;
 }
@@ -163,16 +191,18 @@ interface McpRuntimeState {
 /** Binds session events after cached tool definitions have started loading. */
 function registerMcpSessionLifecycleHandlers(options: {
 	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
 	readonly state: McpRuntimeState;
 	readonly preloadedStatePromise: Promise<PreloadedMcpState>;
 	readonly readConfig: () => Promise<McpWrapperConfigResult>;
 	readonly loadCache: () => Promise<McpWrapperMetadataCache | null>;
 	readonly createManager: McpManagerFactory;
 	readonly queueCacheSave: QueuedCacheSave;
-	readonly registeredToolDefinitions: Map<string, ToolDefinition>;
+	readonly registeredToolDefinitions: Map<string, RegisteredMcpToolEntry>;
 	readonly toolsetRuntime: ToolsetRuntime;
 }): void {
 	options.pi.on("session_start", async (_event, ctx) => {
+		getBackgroundTaskCoordinator(options.pi)?.handleSessionStart();
 		const preloadedState = await options.preloadedStatePromise;
 		const usePreloadedState = !options.state.preloadedStateConsumed;
 		options.state.preloadedStateConsumed = true;
@@ -184,6 +214,7 @@ function registerMcpSessionLifecycleHandlers(options: {
 
 		const result = await handleSessionStart({
 			pi: options.pi,
+			runtimeEnv: options.runtimeEnv,
 			ctx,
 			readConfig: usePreloadedState
 				? async () => preloadedState.configResult
@@ -235,6 +266,8 @@ function registerMcpSessionLifecycleHandlers(options: {
 	options.pi.on("session_shutdown", async () => {
 		options.state.lifecycleVersion += 1;
 		options.state.serverInstructionRecords = [];
+		getBackgroundTaskCoordinator(options.pi)?.handleSessionShutdown();
+		notifySessionShutdown(options.pi);
 		const manager = options.state.activeManager;
 		options.state.activeManager = undefined;
 		await manager?.closeAll();
@@ -339,10 +372,11 @@ function registerMcpRefreshCommand(
 /** Loads valid cached definitions without network access before Pi renders resumed history. */
 async function preloadCachedTools(options: {
 	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
 	readonly readConfig: () => Promise<McpWrapperConfigResult>;
 	readonly loadCache: () => Promise<McpWrapperMetadataCache | null>;
 	readonly getActiveManager: () => McpManagerLike | undefined;
-	readonly registeredToolDefinitions: Map<string, ToolDefinition>;
+	readonly registeredToolDefinitions: Map<string, RegisteredMcpToolEntry>;
 	readonly toolsetRuntime: ToolsetRuntime;
 	readonly state: McpRuntimeState;
 }): Promise<PreloadedMcpState> {
@@ -374,11 +408,13 @@ async function preloadCachedTools(options: {
 	const catalogTools = buildPiToolCatalog(cachedToolLists).tools;
 	registerCatalogTools({
 		pi: options.pi,
+		runtimeEnv: options.runtimeEnv,
 		tools: catalogTools,
 		getActiveManager: options.getActiveManager,
 		registeredToolDefinitions: options.registeredToolDefinitions,
 		servers: configResult.config.mcpServers,
 		widgetLineBudget: configResult.config.widgetLineBudget,
+		includeBackgroundParams: !isChildAgentProcess(options.runtimeEnv),
 	});
 	const catalogToolNames = catalogTools.map((entry) => entry.definition.name);
 	getAgentRuntimeComposition(options.pi).publishBaselineToolNames(
@@ -485,11 +521,14 @@ function registerStartupCatalog({
 	reportStatuses(options.ctx, startup, catalog.rejected);
 	registerCatalogTools({
 		pi: options.pi,
+		runtimeEnv: options.runtimeEnv,
 		tools: catalog.tools,
 		getActiveManager: options.getActiveManager,
 		registeredToolDefinitions: options.registeredToolDefinitions,
 		servers: config.mcpServers,
 		widgetLineBudget: config.widgetLineBudget,
+		includeBackgroundParams:
+			!isChildAgentProcess(options.runtimeEnv) && options.ctx.hasUI !== false,
 	});
 	replaceRuntimeCatalog(
 		options,
@@ -811,31 +850,46 @@ function reportStatuses(
 /** Registers each generated definition once and publishes its exact renderer identities. */
 function registerCatalogTools(options: {
 	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
 	readonly tools: readonly PiToolCatalogEntry[];
 	readonly getActiveManager: () => McpManagerLike | undefined;
-	readonly registeredToolDefinitions: Map<string, ToolDefinition>;
+	readonly registeredToolDefinitions: Map<string, RegisteredMcpToolEntry>;
 	readonly servers: ValidMcpWrapperConfig["mcpServers"];
 	readonly widgetLineBudget: number;
+	readonly includeBackgroundParams: boolean;
 }): void {
+	const coordinator = getBackgroundTaskCoordinator(options.pi);
 	for (const entry of options.tools) {
-		let definition = options.registeredToolDefinitions.get(
+		const includeBackgroundParams =
+			options.includeBackgroundParams &&
+			coordinator?.isEnabledForTool(entry.definition.name) === true;
+		const existing = options.registeredToolDefinitions.get(
 			entry.definition.name,
 		);
-		if (definition === undefined) {
-			definition = buildToolDefinition(
+		if (
+			existing === undefined ||
+			existing.includeBackgroundParams !== includeBackgroundParams
+		) {
+			const definition = buildToolDefinition({
+				pi: options.pi,
+				runtimeEnv: options.runtimeEnv,
 				entry,
-				options.getActiveManager,
-				options.servers,
-				options.widgetLineBudget,
-			);
-			options.registeredToolDefinitions.set(entry.definition.name, definition);
+				getActiveManager: options.getActiveManager,
+				servers: options.servers,
+				widgetLineBudget: options.widgetLineBudget,
+				includeBackgroundParams,
+			});
+			options.registeredToolDefinitions.set(entry.definition.name, {
+				definition,
+				includeBackgroundParams,
+			});
 			registerPackageTool(options.pi, definition);
 			continue;
 		}
 
 		// Existing dynamic definitions must rejoin the event-bus publisher after
 		// session replacement without registering the Pi tool a second time.
-		registerPackageToolPresentation(options.pi, definition);
+		registerPackageToolPresentation(options.pi, existing.definition);
 	}
 }
 
@@ -908,43 +962,190 @@ function refreshCacheInBackground({
 }
 
 /** Builds a generated tool whose renderer is available before its session manager becomes active. */
-function buildToolDefinition(
-	entry: PiToolCatalogEntry,
-	getActiveManager: () => Pick<McpClientManager, "callTool"> | undefined,
-	servers: ValidMcpWrapperConfig["mcpServers"],
-	widgetLineBudget: number,
-): ToolDefinition {
+function buildToolDefinition(input: {
+	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
+	readonly entry: PiToolCatalogEntry;
+	readonly getActiveManager: () =>
+		| Pick<McpClientManager, "callTool">
+		| undefined;
+	readonly servers: ValidMcpWrapperConfig["mcpServers"];
+	readonly widgetLineBudget: number;
+	readonly includeBackgroundParams: boolean;
+}): ToolDefinition {
+	const adapted = adaptMcpInputSchemaWithBackground(
+		input.entry.definition.parameters,
+		{ includeBackgroundParams: input.includeBackgroundParams },
+	);
 	return {
-		name: entry.definition.name,
-		label: entry.definition.name,
-		description: buildToolDescription(entry),
-		promptSnippet: buildPromptSnippet(entry),
-		parameters: entry.definition.parameters,
+		name: input.entry.definition.name,
+		label: input.entry.definition.name,
+		description: buildToolDescription(input.entry),
+		promptSnippet: buildPromptSnippet(input.entry),
+		parameters: adapted.parameters,
 		renderCall: (args, theme, context) =>
-			renderMcpToolCall(entry.definition.name, args, theme, context),
+			renderMcpToolCall(input.entry.definition.name, args, theme, {
+				...context,
+				ownsBackground:
+					!input.includeBackgroundParams || adapted.ownsBackground,
+				ownsWaitSeconds:
+					!input.includeBackgroundParams || adapted.ownsWaitSeconds,
+			}),
 		renderResult: (result, options, theme, context) =>
 			renderMcpToolResult(result, options, theme, {
-				isError: context.isError,
-				widgetLineBudget,
+				isError: context?.isError,
+				widgetLineBudget: input.widgetLineBudget,
 			}),
-		async execute(_toolCallId, params) {
-			const serverConfig = servers[entry.route.serverKey];
-			if (serverConfig === undefined) {
-				throw new Error(
-					`missing MCP server config for ${entry.route.serverKey}`,
-				);
-			}
-			const manager = getActiveManager();
-			if (manager === undefined) {
-				throw new Error("MCP manager is not active");
-			}
+		execute(...[toolCallId, params, signal, onUpdate, ctx]) {
+			return executeMcpToolWithBackground({
+				pi: input.pi,
+				runtimeEnv: input.runtimeEnv,
+				entry: input.entry,
+				adapted,
+				getActiveManager: input.getActiveManager,
+				servers: input.servers,
+				toolCallId,
+				params,
+				signal,
+				onUpdate,
+				ctx,
+			});
+		},
+	};
+}
+
+function executeMcpToolWithBackground(input: {
+	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
+	readonly entry: PiToolCatalogEntry;
+	readonly adapted: ReturnType<typeof adaptMcpInputSchemaWithBackground>;
+	readonly getActiveManager: () =>
+		| Pick<McpClientManager, "callTool">
+		| undefined;
+	readonly servers: ValidMcpWrapperConfig["mcpServers"];
+	readonly toolCallId: string;
+	readonly params: unknown;
+	readonly signal: AbortSignal | undefined;
+	readonly onUpdate: AgentToolUpdateCallback<unknown> | undefined;
+	readonly ctx: ExtensionToolContext;
+}): Promise<AgentToolResult<unknown>> {
+	const serverConfig = input.servers[input.entry.route.serverKey];
+	if (serverConfig === undefined) {
+		return Promise.reject(
+			new Error(`missing MCP server config for ${input.entry.route.serverKey}`),
+		);
+	}
+	const manager = input.getActiveManager();
+	if (manager === undefined) {
+		return Promise.reject(new Error("MCP manager is not active"));
+	}
+
+	const extracted = extractMcpCallArgs(input.params, input.adapted);
+	const label = formatMcpTaskLabel(
+		input.entry.definition.name,
+		extracted.forwardedArgs,
+	);
+	return runWithBackgroundSupport({
+		pi: input.pi,
+		ctx: input.ctx,
+		toolCallId: input.toolCallId,
+		toolName: input.entry.definition.name,
+		label,
+		signal: input.signal,
+		onUpdate: input.onUpdate,
+		background: extracted.background,
+		waitSeconds: extracted.waitSeconds,
+		env: input.runtimeEnv,
+		executeTask: async (taskSignal, update) => {
+			update({
+				content: [
+					{
+						type: "text",
+						text: `Calling ${input.entry.definition.name}...`,
+					},
+				],
+				details: { rawResult: undefined, isError: false },
+			});
 			const result = await manager.callTool(
-				entry.route,
+				input.entry.route,
 				serverConfig,
-				params as Record<string, unknown>,
+				extracted.forwardedArgs,
+				taskSignal,
 			);
 			return mapMcpToolResult(result as Parameters<typeof mapMcpToolResult>[0]);
 		},
+		formatBackgroundResult: formatMcpBackgroundResult,
+		formatCallbackMessage: (outcome) =>
+			formatBackgroundCallbackPayload(outcome, "(no output)"),
+	});
+}
+
+function extractMcpCallArgs(
+	params: unknown,
+	adapted: ReturnType<typeof adaptMcpInputSchemaWithBackground>,
+): {
+	readonly background: boolean | undefined;
+	readonly waitSeconds: number | undefined;
+	readonly forwardedArgs: Record<string, unknown>;
+} {
+	if (!isRecord(params)) {
+		return {
+			background: undefined,
+			waitSeconds: undefined,
+			forwardedArgs: {},
+		};
+	}
+	const rawBackground = params["background"];
+	const rawWaitSeconds = params["wait_seconds"];
+	const background =
+		!adapted.ownsBackground && typeof rawBackground === "boolean"
+			? rawBackground
+			: undefined;
+	const waitSeconds =
+		!adapted.ownsWaitSeconds && typeof rawWaitSeconds === "number"
+			? rawWaitSeconds
+			: undefined;
+	const forwardedArgs: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(params)) {
+		if (key === "background" && !adapted.ownsBackground) {
+			continue;
+		}
+		if (key === "wait_seconds" && !adapted.ownsWaitSeconds) {
+			continue;
+		}
+		Object.defineProperty(forwardedArgs, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+	}
+	return { background, waitSeconds, forwardedArgs };
+}
+
+function formatMcpTaskLabel(
+	toolName: string,
+	args: Record<string, unknown>,
+): string {
+	const serialized = JSON.stringify(args) ?? "";
+	const raw =
+		serialized.length > 0 && serialized !== "{}"
+			? `${toolName} ${serialized}`
+			: toolName;
+	return normalizeTerminalDisplayText(raw);
+}
+
+function formatMcpBackgroundResult(
+	info: BackgroundStartInfo<unknown>,
+): AgentToolResult<unknown> {
+	return {
+		content: [
+			{
+				type: "text",
+				text: `Tool "${info.toolName}" (${info.label}) moved to background as task ${info.taskId} (${info.reason}, elapsed ${info.elapsedMs}ms).`,
+			},
+		],
+		details: { rawResult: undefined, isError: false },
 	};
 }
 

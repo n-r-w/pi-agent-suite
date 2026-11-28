@@ -1,3 +1,8 @@
+import { env as processEnv } from "node:process";
+import type {
+	AgentToolResult,
+	AgentToolUpdateCallback,
+} from "@earendil-works/pi-agent-core";
 import { completeSimple as defaultCompleteSimple } from "@earendil-works/pi-ai/compat";
 import type {
 	ExtensionAPI,
@@ -7,6 +12,19 @@ import { Type } from "typebox";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
 import { readSuiteConfigFile } from "../../shared/agent-suite-storage";
 import type { AuxiliaryLlmCompletion } from "../../shared/auxiliary-llm";
+import type {
+	BackgroundCallbackMessagePayload,
+	BackgroundStartInfo,
+	BackgroundTaskOutcome,
+} from "../../shared/background-tasks/contracts.ts";
+import { getBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator.ts";
+import {
+	extractResultText,
+	runWithBackgroundSupport,
+} from "../../shared/background-tasks/runner.ts";
+import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
+import { isAbortError } from "../../shared/retry.ts";
+import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
 import { registerPackageTool } from "../../shared/tool-presentation/registry";
 import { publishUsageEvent } from "../../shared/usage-events";
 import { parseVisionConfig, type VisionConfig } from "./config";
@@ -17,7 +35,12 @@ import { renderVisionCall, renderVisionResult } from "./rendering";
 const TOOL_NAME = "describe_image";
 const EXTENSION_DIRECTORY = "vision";
 const ERROR_PREFIX_PATTERN = /^[^:]+:\s*/;
-const TOOL_PARAMETERS = Type.Object(
+
+const BASE_VISION_DESCRIPTION =
+	"Analyze one image file with a vision model. You cannot see images directly - read tool will not show them to you, so use describe_image instead of read for any image question. Each call is independent and does not remember earlier calls; ask everything about image in one prompt.";
+const BACKGROUND_VISION_DESCRIPTION = `${BASE_VISION_DESCRIPTION} Optionally set background=true to run immediately in the background, or wait_seconds to move to the background after waiting that many seconds.`;
+
+const TOOL_SYNC_PARAMETERS = Type.Object(
 	{
 		image_path: Type.String({
 			minLength: 1,
@@ -32,9 +55,38 @@ const TOOL_PARAMETERS = Type.Object(
 	{ additionalProperties: false },
 );
 
+const TOOL_PARAMETERS = Type.Object(
+	{
+		image_path: Type.String({
+			minLength: 1,
+			description: "Path to image file.",
+		}),
+		prompt: Type.String({
+			minLength: 1,
+			maxLength: 2048,
+			description: "Question or instruction to answer about image",
+		}),
+		background: Type.Optional(
+			Type.Boolean({
+				description:
+					"Run image analysis immediately in the background and return a task handle; the final result arrives later as a callback message.",
+			}),
+		),
+		wait_seconds: Type.Optional(
+			Type.Number({
+				description:
+					"Foreground wait threshold in seconds before moving image analysis to the background (0 starts in the background immediately).",
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
+
 interface VisionParams {
 	readonly image_path: string;
 	readonly prompt: string;
+	readonly background?: boolean | undefined;
+	readonly wait_seconds?: number | undefined;
 }
 
 type VisionExecutionContext = Parameters<
@@ -52,21 +104,42 @@ export default function vision(
 	dependencies: {
 		readonly completeSimple?: AuxiliaryLlmCompletion;
 		readonly readConfigFile?: typeof readSuiteConfigFile;
+		readonly env?: NodeJS.ProcessEnv | undefined;
 	} = {},
 ): void {
+	const runtimeEnv = dependencies.env ?? processEnv;
+	const isChild = isChildAgentProcess(runtimeEnv);
+	let advertisedBackground = !isChild;
 	const completeSimple = dependencies.completeSimple ?? defaultCompleteSimple;
 	const readConfigFile = dependencies.readConfigFile ?? readSuiteConfigFile;
 	let config = defaultConfig();
 	const sync = createToolSynchronizer(pi, () => config);
+	const registerVisionTool = (includeBackground: boolean): void => {
+		registerPackageTool(
+			pi,
+			createToolDefinition({
+				pi,
+				runtimeEnv,
+				getConfig: () => config,
+				completeSimple,
+				includeBackground,
+			}),
+		);
+	};
 	pi.on("session_start", async (_event, ctx) => {
+		const nextAdvertise =
+			!isChild &&
+			ctx.hasUI !== false &&
+			getBackgroundTaskCoordinator(pi)?.isEnabledForTool(TOOL_NAME) === true;
+		if (nextAdvertise !== advertisedBackground) {
+			advertisedBackground = nextAdvertise;
+			registerVisionTool(nextAdvertise);
+		}
 		config = await loadConfig(ctx.ui, readConfigFile);
 		sync(ctx.model);
 	});
 	pi.on("model_select", (event) => sync(event.model));
-	registerPackageTool(
-		pi,
-		createToolDefinition(pi, () => config, completeSimple),
-	);
+	registerVisionTool(advertisedBackground);
 	getAgentRuntimeComposition(pi).publishBaselineToolNames([TOOL_NAME]);
 }
 
@@ -86,35 +159,117 @@ function createToolSynchronizer(
 	};
 }
 
-function createToolDefinition(
-	pi: ExtensionAPI,
-	getConfig: () => VisionConfig,
-	completeSimple: AuxiliaryLlmCompletion,
-): ToolDefinition<typeof TOOL_PARAMETERS> {
+function createToolDefinition(input: {
+	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
+	readonly getConfig: () => VisionConfig;
+	readonly completeSimple: AuxiliaryLlmCompletion;
+	readonly includeBackground: boolean;
+}): ToolDefinition<typeof TOOL_PARAMETERS | typeof TOOL_SYNC_PARAMETERS> {
 	return {
 		name: TOOL_NAME,
 		label: "Describe Image",
-		description:
-			"Analyze one image file with a vision model. You cannot see images directly - read tool will not show them to you, so use describe_image instead of read for any image question. Each call is independent and does not remember earlier calls; ask everything about image in one prompt.",
+		description: input.includeBackground
+			? BACKGROUND_VISION_DESCRIPTION
+			: BASE_VISION_DESCRIPTION,
 		promptSnippet:
 			"Analyze one image file and return a text description or answer questions about it",
 		promptGuidelines: [
 			"Use describe_image instead of read for any image; your model cannot view images directly.",
 		],
-		parameters: TOOL_PARAMETERS,
+		parameters: input.includeBackground
+			? TOOL_PARAMETERS
+			: TOOL_SYNC_PARAMETERS,
 		executionMode: "sequential" as const,
 		renderCall: renderVisionCall,
-		renderResult: renderVisionResult,
-		async execute(...[_toolCallId, params, signal, _onUpdate, ctx]) {
-			return executeVisionCall({
-				params: params as VisionParams,
-				signal,
-				ctx,
-				config: getConfig(),
-				completeSimple,
-				pi,
+		renderResult(result, renderOptions, theme, context) {
+			return renderVisionResult(result, renderOptions, theme, {
+				...(context ?? {}),
 			});
 		},
+		execute(...[toolCallId, params, signal, onUpdate, ctx]) {
+			return executeVisionWithBackground({
+				pi: input.pi,
+				runtimeEnv: input.runtimeEnv,
+				toolCallId,
+				params: params as VisionParams,
+				signal,
+				onUpdate,
+				ctx,
+				config: input.getConfig(),
+				completeSimple: input.completeSimple,
+			});
+		},
+	};
+}
+
+function executeVisionWithBackground(input: {
+	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
+	readonly toolCallId: string;
+	readonly params: VisionParams;
+	readonly signal: AbortSignal | undefined;
+	readonly onUpdate: AgentToolUpdateCallback<unknown> | undefined;
+	readonly ctx: VisionExecutionContext;
+	readonly config: VisionConfig;
+	readonly completeSimple: AuxiliaryLlmCompletion;
+}): Promise<AgentToolResult<unknown>> {
+	const label = normalizeTerminalDisplayText(input.params.image_path);
+	return runWithBackgroundSupport({
+		pi: input.pi,
+		ctx: input.ctx,
+		toolCallId: input.toolCallId,
+		toolName: TOOL_NAME,
+		label,
+		signal: input.signal,
+		onUpdate: input.onUpdate,
+		background: input.params.background,
+		waitSeconds: input.params.wait_seconds,
+		env: input.runtimeEnv,
+		executeTask: (taskSignal, update) => {
+			update({
+				content: [{ type: "text", text: "Analyzing image..." }],
+				details: {},
+			});
+			return executeVisionCall({
+				params: input.params,
+				signal: taskSignal,
+				ctx: input.ctx,
+				config: input.config,
+				completeSimple: input.completeSimple,
+				pi: input.pi,
+			});
+		},
+		formatBackgroundResult: formatVisionBackgroundResult,
+		formatCallbackMessage: formatVisionCallbackMessage,
+	});
+}
+
+function formatVisionBackgroundResult(
+	info: BackgroundStartInfo<unknown>,
+): AgentToolResult<unknown> {
+	return {
+		content: [
+			{
+				type: "text",
+				text: `Tool "${TOOL_NAME}" (${info.label}) moved to background as task ${info.taskId} (${info.reason}, elapsed ${info.elapsedMs}ms).`,
+			},
+		],
+		details: {},
+	};
+}
+
+function formatVisionCallbackMessage(
+	outcome: BackgroundTaskOutcome<unknown>,
+): BackgroundCallbackMessagePayload {
+	const outputText =
+		outcome.result !== undefined
+			? extractResultText(outcome.result)
+			: (outcome.error ?? "(no output)");
+	const header = `[background:${outcome.taskId}] ${TOOL_NAME} (${outcome.label}) ${outcome.status} in ${outcome.durationMs}ms`;
+	return {
+		content: outputText.length > 0 ? `${header}\n\n${outputText}` : header,
+		summary: outputText,
 	};
 }
 
@@ -156,8 +311,11 @@ async function executeVisionCall(options: {
 			}),
 		);
 	} catch (error) {
+		if (isAbortError(error) || options.signal?.aborted === true) {
+			throw error;
+		}
 		const { code, message } = formatImageError(error);
-		return toolResult(`[error: ${code} — ${message}]`);
+		return toolResult(`[error: ${code} — ${message}]`, true);
 	}
 }
 
@@ -180,8 +338,12 @@ async function loadConfig(
 	return parsed.config;
 }
 
-function toolResult(text: string) {
-	return { content: [{ type: "text" as const, text }], details: {} };
+function toolResult(text: string, isError = false) {
+	return {
+		content: [{ type: "text" as const, text }],
+		details: {},
+		...(isError ? { isError: true } : {}),
+	};
 }
 
 function formatImageError(error: unknown): {

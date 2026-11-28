@@ -9,6 +9,7 @@
 - Missing `config.json` enables the extension with the platform default command when one exists.
 - The extension does not play a sound for child agent runs.
 - The extension does not play a sound when the agent run ends with `error` or `aborted`.
+- The extension suppresses playback on intermediate `agent_end` turns while any background task ([background-tools](background-tools.md)) or active direct/nested subagent or wait ([run-subagent](run-subagent.md)) is still running, playing once the final turn completes with no active asynchronous work remaining.
 - Invalid configuration disables playback until the configuration is fixed.
 - Playback failures do not interrupt the agent run.
 

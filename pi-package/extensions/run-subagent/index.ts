@@ -13,11 +13,18 @@ import { getAgentRegistryWarningReporter } from "../../shared/agent-registry-war
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
 import { getSuiteExtensionDir } from "../../shared/agent-suite-storage";
 import type { AuxiliaryLlmCompletion } from "../../shared/auxiliary-llm";
+import {
+	beginAsyncCallbackBuffering,
+	discardBufferedAsyncCallbacks,
+	finishAsyncCallbackBuffering,
+} from "../../shared/background-tasks/completion-gate";
+import { getBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator";
 import { createChildAuthStartupDiagnosticRecorder } from "../../shared/child-auth-startup-diagnostic";
 import {
 	type ChildStartupConfig,
 	readChildStartupConfig,
 } from "../../shared/child-startup-config";
+import { isCompactionInterruptionActive } from "../../shared/compaction-trigger-protocol";
 import { readFooterConfig } from "../../shared/footer-config";
 import { registerKnowledgeHierarchyClient } from "../../shared/knowledge-runtime";
 import {
@@ -34,6 +41,18 @@ import {
 	publishPromptContribution,
 	resolveLaunchConfiguration,
 } from "./agent-policy";
+import {
+	attachWaitTerminalInput,
+	createRootFeedbackDelivery,
+	type DirectWaitToolResult,
+	disposeWaitTerminalInput,
+	executeRootWaitWithBackground,
+	type RootFeedbackDelivery,
+	runQueryWithBackgroundSupport,
+	subscribeActiveSubagentCount,
+	subscribeSubagentControlChannels,
+	type WaitUiDetachState,
+} from "./background-integration";
 import { readCancellationError } from "./cancellation-reason";
 import {
 	parseSubagentQueryRequest,
@@ -43,11 +62,13 @@ import {
 	type SubagentFailureDetails,
 	type SubagentNormalResult,
 	SubagentQueryParameters,
+	SubagentQuerySyncParameters,
 	SubagentStartParameters,
 	SubagentSteerParameters,
 	SubagentToolError,
 	SubagentWaitParameters,
 	type SubagentWaitRequest,
+	SubagentWaitSyncParameters,
 } from "./contracts";
 import { SubagentCoordinator } from "./coordinator";
 import type {
@@ -62,7 +83,7 @@ import {
 	SUBAGENTS_EXTENSION_DIR,
 	type SubagentsConfig,
 } from "./entry-config";
-import { readSubagentAgentId } from "./environment";
+import { isChildAgentEnvironment, readSubagentAgentId } from "./environment";
 import { errorMessage } from "./error-message";
 import { readSubagentExtensionArgs } from "./extension-config";
 import { materializeForkHierarchy } from "./fork-hierarchy";
@@ -91,6 +112,7 @@ import { installSubagentStatusIndicator } from "./management-screen/status-indic
 import {
 	type ActiveOwnerSessionWriter,
 	createHistoryMessage,
+	type HistoryDeliveryOptions,
 	SessionStore,
 	SUBAGENT_HISTORY_CUSTOM_TYPE,
 	SUBAGENT_JOURNAL_CUSTOM_TYPE,
@@ -133,7 +155,9 @@ import { resolveWorkingDirectory } from "./working-directory";
 
 const EXTENSION_DESCRIPTION = readPrompt("extension-description.md");
 const START_DESCRIPTION = readPrompt("start-description.md");
+const START_WAIT_DESCRIPTION = readPrompt("start-description-wait.md");
 const STEER_DESCRIPTION = readPrompt("steer-description.md");
+const STEER_WAIT_DESCRIPTION = readPrompt("steer-description-wait.md");
 const WAIT_DESCRIPTION = readPrompt("wait-description.md");
 const QUERY_DESCRIPTION = readPrompt("query-description.md");
 const QUERY_SYSTEM_PROMPT = readPrompt("query-system.md");
@@ -158,10 +182,12 @@ interface RootRuntime {
 	readonly supervisor: InvocationSupervisor;
 	readonly recoveries: RuntimeFailureRecoveryTracker;
 	readonly queryBranches: QueryBranchAccess;
+	readonly feedbackDelivery: RootFeedbackDelivery;
 	readonly management?: RootManagementRuntime;
+	dispose(): void;
 }
 
-interface RuntimeState {
+interface RuntimeState extends WaitUiDetachState {
 	readonly resolveConfig: () => Promise<SubagentsConfig>;
 	readonly failures: Map<string, SubagentFailureDetails>;
 	readonly childStartupConfig: ChildStartupConfig;
@@ -173,28 +199,39 @@ interface RuntimeState {
 	readonly launch: LaunchGate;
 	config: SubagentsConfig | undefined;
 	initialization: Promise<void> | undefined;
+	readonly pendingInitializations: Set<Promise<void>>;
+	lifecycleEpoch: number;
+	sessionActive: boolean;
 	workerBridge: WorkerRuntimeBridge | undefined;
 	rootRuntime: RootRuntime | undefined;
 	workerWriter: ActiveOwnerSessionWriter | undefined;
 	workerStore: SessionStore | undefined;
 	disposeKnowledgeHierarchyClient: (() => void) | undefined;
 	promptPublished: boolean;
+	hideWaitTool: boolean;
+	registeredInteractiveRootMode: boolean;
+	registrations?: {
+		readonly start: RegisteredToolDefinition;
+		readonly steer: RegisteredToolDefinition;
+		readonly wait: RegisteredToolDefinition;
+		readonly query: RegisteredToolDefinition;
+	};
 	managementRegistered: boolean;
 }
 
 type RuntimeStateResolver = () => Promise<RuntimeState>;
-type RegisteredToolExecute = Parameters<
-	ExtensionAPI["registerTool"]
->[0]["execute"];
+type RegisteredToolDefinition = Parameters<ExtensionAPI["registerTool"]>[0];
+type RegisteredToolExecute = RegisteredToolDefinition["execute"];
 type RegisteredToolExecuteArgs = Parameters<RegisteredToolExecute>;
 
 /** Marks internal root cancellation so the bridge returns no public subagent failure. */
 class RuntimeOperationCancellationError extends Error {}
 
 /** Keeps one registered definition mutable until Pi completes extension loading. */
-interface RegisteredDescription {
+type RegisteredDescription = RegisteredToolDefinition & {
 	description: string;
-}
+	parameters: unknown;
+};
 
 /** Provides isolated external effects used by subagent query execution. */
 interface SubagentsDependencies {
@@ -210,77 +247,155 @@ export default async function subagents(
 		completeSimple: defaultCompleteSimple,
 	},
 ): Promise<void> {
-	const childStartupConfig = readChildStartupConfig();
-	const recordChildStartupAttempt =
-		createChildAuthStartupDiagnosticRecorder(pi);
 	let configReady: Promise<SubagentsConfig> | undefined;
-	const state: RuntimeState = {
-		resolveConfig: () =>
+	const state = createInitialSubagentState(
+		pi,
+		dependencies,
+		() =>
 			configReady ??
 			Promise.reject(new Error("subagent configuration is initializing")),
-		failures: new Map(),
-		childStartupConfig,
-		extensionArgs: readSubagentExtensionArgs(),
-		recordChildStartupAttempt,
-		launch: new LaunchGate(dependencies.exitTarget),
-		config: undefined,
-		initialization: undefined,
-		workerBridge: undefined,
-		rootRuntime: undefined,
-		workerWriter: undefined,
-		workerStore: undefined,
-		disposeKnowledgeHierarchyClient: undefined,
-		promptPublished: false,
-		managementRegistered: false,
-	};
+	);
 	const resolveState = (): Promise<RuntimeState> => resolveRuntimeState(state);
 	pi.registerMessageRenderer(
 		SUBAGENT_HISTORY_CUSTOM_TYPE,
 		renderSubagentFeedback,
 	);
-	// Agent-core receives all definitions before configuration or session I/O begins.
-	const registrations = {
-		start: registerStartTool(pi, resolveState),
-		steer: registerSteerTool(pi, resolveState),
-		wait: registerWaitTool(pi, resolveState),
-		query: registerQueryTool(
-			pi,
-			resolveState,
-			dependencies.completeSimple ?? defaultCompleteSimple,
-		),
-	};
+	const registrations = registerInitialSubagentTools(
+		pi,
+		resolveState,
+		dependencies.completeSimple ?? defaultCompleteSimple,
+		state.registeredInteractiveRootMode,
+	);
+	state.registrations = registrations as NonNullable<
+		RuntimeState["registrations"]
+	>;
 	getAgentRuntimeComposition(pi).publishBaselineToolNames([
 		...SUBAGENT_TOOL_NAME_SET,
 	]);
 	registerLaunchedSubagentFlag(pi);
 	registerLifecycleHandlers(pi, state);
 	configReady = readConfig();
-	// Pi awaits the factory promise before copying definitions into its first agent snapshot.
 	const config = await configReady;
+	applyLoadedToolDescriptions(registrations, config, state);
+}
+
+function createInitialSubagentState(
+	pi: ExtensionAPI,
+	dependencies: SubagentsDependencies,
+	resolveConfig: () => Promise<SubagentsConfig>,
+): RuntimeState {
+	return {
+		resolveConfig,
+		failures: new Map(),
+		childStartupConfig: readChildStartupConfig(),
+		extensionArgs: readSubagentExtensionArgs(),
+		recordChildStartupAttempt: createChildAuthStartupDiagnosticRecorder(pi),
+		launch: new LaunchGate(dependencies.exitTarget),
+		config: undefined,
+		initialization: undefined,
+		pendingInitializations: new Set(),
+		lifecycleEpoch: 0,
+		sessionActive: false,
+		workerBridge: undefined,
+		rootRuntime: undefined,
+		workerWriter: undefined,
+		workerStore: undefined,
+		disposeKnowledgeHierarchyClient: undefined,
+		promptPublished: false,
+		hideWaitTool: false,
+		registeredInteractiveRootMode: !isChildAgentEnvironment(),
+		managementRegistered: false,
+		activeWaitDetachers: new Set(),
+		activeUiPromptDepth: 0,
+		pendingCtrlBConsume: false,
+		inManualShortcutDispatch: false,
+		terminalInputUnsubscribe: undefined,
+	};
+}
+
+function registerInitialSubagentTools(
+	pi: ExtensionAPI,
+	resolveState: RuntimeStateResolver,
+	completeSimple: AuxiliaryLlmCompletion,
+	interactiveRoot: boolean,
+) {
+	return {
+		start: registerStartTool(
+			pi,
+			resolveState,
+			interactiveRoot ? START_DESCRIPTION : START_WAIT_DESCRIPTION,
+		),
+		steer: registerSteerTool(
+			pi,
+			resolveState,
+			interactiveRoot ? STEER_DESCRIPTION : STEER_WAIT_DESCRIPTION,
+		),
+		wait: registerWaitTool(
+			pi,
+			resolveState,
+			interactiveRoot ? SubagentWaitParameters : SubagentWaitSyncParameters,
+		),
+		query: registerQueryTool(
+			pi,
+			resolveState,
+			completeSimple,
+			interactiveRoot ? SubagentQueryParameters : SubagentQuerySyncParameters,
+		),
+	};
+}
+
+function applyLoadedToolDescriptions(
+	registrations: ReturnType<typeof registerInitialSubagentTools>,
+	config: SubagentsConfig,
+	state: RuntimeState,
+): void {
 	registrations.start.description =
-		config.startDescription ?? START_DESCRIPTION;
+		config.startDescription ??
+		(state.registeredInteractiveRootMode
+			? START_DESCRIPTION
+			: START_WAIT_DESCRIPTION);
 	registrations.steer.description =
-		config.steerDescription ?? STEER_DESCRIPTION;
+		config.steerDescription ??
+		(state.registeredInteractiveRootMode
+			? STEER_DESCRIPTION
+			: STEER_WAIT_DESCRIPTION);
 	registrations.wait.description = config.waitDescription ?? WAIT_DESCRIPTION;
 }
 
 /** Resolves the runtime initialized by the current session_start event. */
 async function resolveRuntimeState(state: RuntimeState): Promise<RuntimeState> {
-	if (state.initialization === undefined) {
+	if (!state.sessionActive || state.initialization === undefined) {
 		throw new SubagentToolError(
 			"start_failed",
 			"Subagent tools are unavailable",
 		);
 	}
+	const init = state.initialization;
+	const epoch = state.lifecycleEpoch;
 	try {
-		await state.initialization;
+		await init;
 	} catch {
 		throw new SubagentToolError(
 			"start_failed",
 			"Subagent tools are unavailable",
 		);
 	}
-	return state;
+	if (!state.sessionActive) {
+		throw new SubagentToolError(
+			"start_failed",
+			"Subagent tools are unavailable",
+		);
+	}
+	if (state.lifecycleEpoch === epoch) {
+		return state;
+	}
+	if (state.initialization === init) {
+		throw new SubagentToolError(
+			"start_failed",
+			"Subagent tools are unavailable",
+		);
+	}
+	return resolveRuntimeState(state);
 }
 
 /** Registers session, reconciliation, shutdown, and failed-result handlers. */
@@ -289,10 +404,20 @@ function registerLifecycleHandlers(
 	state: RuntimeState,
 ): void {
 	pi.on("session_start", (event, ctx) => {
-		state.initialization = state.launch.run(() =>
+		const init = state.launch.run(() =>
 			handleSessionStart(pi, state, event, ctx),
 		);
-		return state.initialization;
+		state.initialization = init;
+		const tracked = init.then(
+			() => {
+				state.pendingInitializations.delete(tracked);
+			},
+			() => {
+				state.pendingInitializations.delete(tracked);
+			},
+		);
+		state.pendingInitializations.add(tracked);
+		return init;
 	});
 	// Pi can accept input before session_start settles, and a failed launch must run no agent.
 	pi.on("input", async () => {
@@ -300,8 +425,28 @@ function registerLifecycleHandlers(
 		return state.launch.failed ? { action: "handled" as const } : undefined;
 	});
 	pi.on("message_end", (_event, ctx) => reconcileRuntime(state, ctx));
-	pi.on("agent_end", (event, ctx) => handleAgentEnd(state, event, ctx));
-	pi.on("session_shutdown", (_event, ctx) => handleSessionShutdown(state, ctx));
+	pi.on("agent_end", (event, ctx) =>
+		isCompactionInterruptionActive(pi)
+			? undefined
+			: handleAgentEnd(state, event, ctx),
+	);
+	pi.on("ui_prompt_start", () => {
+		state.activeUiPromptDepth += 1;
+	});
+	pi.on("ui_prompt_end", () => {
+		state.activeUiPromptDepth = Math.max(0, state.activeUiPromptDepth - 1);
+	});
+	pi.on("session_before_compact", (event) =>
+		beginAsyncCallbackBuffering(pi, event.signal),
+	);
+	pi.on("session_compact", () => finishAsyncCallbackBuffering(pi));
+	pi.on("session_compact_failed", (event) =>
+		finishAsyncCallbackBuffering(pi, event.aborted),
+	);
+	pi.on("session_shutdown", (_event, ctx) => {
+		discardBufferedAsyncCallbacks(pi);
+		return handleSessionShutdown(state, ctx);
+	});
 	pi.on("tool_result", (event) => {
 		if (!SUBAGENT_TOOL_NAME_SET.has(event.toolName) || !event.isError) {
 			return undefined;
@@ -322,8 +467,19 @@ async function handleSessionStart(
 	event: SessionStartEvent,
 	ctx: ExtensionContext,
 ): Promise<void> {
+	const epoch = ++state.lifecycleEpoch;
+	state.sessionActive = true;
+	state.rootRuntime?.dispose();
+	state.rootRuntime = undefined;
+	disposeWaitTerminalInput(state);
+	state.activeUiPromptDepth = 0;
+	state.pendingCtrlBConsume = false;
+	state.inManualShortcutDispatch = false;
 	getAgentRegistryWarningReporter(pi, ctx);
 	const config = await state.resolveConfig();
+	if (state.lifecycleEpoch !== epoch) {
+		return;
+	}
 	state.config = config;
 	if (!config.enabled) {
 		if (config.issue !== undefined && ctx.hasUI) {
@@ -332,43 +488,94 @@ async function handleSessionStart(
 		failLaunchWhenDisabled(pi, ctx, state.launch, config.issue);
 		return;
 	}
-	if (!state.promptPublished) {
+	state.workerBridge ??= installWorkerRuntimeBridge();
+	state.hideWaitTool =
+		ctx.hasUI && !isChildAgentEnvironment() && state.workerBridge === undefined;
+	syncSubagentToolDefinitionsForMode(pi, state);
+	const wasPromptPublished = state.promptPublished;
+	if (!wasPromptPublished) {
 		publishPromptContribution(
 			pi,
 			config.maxDepth,
 			config.extensionDescription ?? EXTENSION_DESCRIPTION,
+			() => state.hideWaitTool,
 		);
 		state.promptPublished = true;
+	} else {
+		getAgentRuntimeComposition(pi).reconcileActiveTools();
 	}
 	applyChildToolPolicy(pi);
-	state.workerBridge ??= installWorkerRuntimeBridge();
 	if (state.workerBridge === undefined) {
-		state.rootRuntime?.management?.dispose();
-		if (event.reason === "fork") {
-			materializeForkHierarchy(ctx.sessionManager, (snapshot) => {
-				pi.appendEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, snapshot);
-			});
-		}
-		await applyLaunchedSubagent(pi, ctx, state.launch);
-		state.rootRuntime = await createRootRuntime(pi, ctx, state);
-		registerManagementEntries(pi, state, ctx);
+		await initializeRootSession({ pi, state, event, ctx, epoch });
 		return;
 	}
+	await initializeWorkerSession({
+		pi,
+		state,
+		ctx,
+		workerBridge: state.workerBridge,
+		epoch,
+	});
+}
+
+async function initializeRootSession(options: {
+	readonly pi: ExtensionAPI;
+	readonly state: RuntimeState;
+	readonly event: SessionStartEvent;
+	readonly ctx: ExtensionContext;
+	readonly epoch: number;
+}): Promise<void> {
+	const { pi, state, event, ctx, epoch } = options;
+	if (event.reason === "fork") {
+		materializeForkHierarchy(ctx.sessionManager, (snapshot) => {
+			pi.appendEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, snapshot);
+		});
+	}
+	await applyLaunchedSubagent(pi, ctx, state.launch);
+	if (state.lifecycleEpoch !== epoch) {
+		return;
+	}
+	const runtime = await createRootRuntime(pi, ctx, state);
+	if (state.lifecycleEpoch !== epoch) {
+		runtime.dispose();
+		runtime.store.unregisterActive(runtime.owner.ownerPiSessionId);
+		return;
+	}
+	state.rootRuntime = runtime;
+	if (!isChildAgentEnvironment()) {
+		attachWaitTerminalInput(pi, ctx, state);
+	}
+	registerManagementEntries(pi, state, ctx);
+}
+
+async function initializeWorkerSession(options: {
+	readonly pi: ExtensionAPI;
+	readonly state: RuntimeState;
+	readonly ctx: ExtensionContext;
+	readonly workerBridge: WorkerRuntimeBridge;
+	readonly epoch: number;
+}): Promise<void> {
+	const { pi, state, ctx, workerBridge, epoch } = options;
 	const owner = ownerFromContext(ctx);
 	const store = new SessionStore();
 	const writer = createActiveWriter(pi, ctx, owner);
 	state.workerStore = store;
 	state.workerWriter = writer;
 	store.registerActive(writer);
-	state.workerBridge.activate(owner, (operation, payload) =>
+	workerBridge.activate(owner, (operation, payload) =>
 		handleWorkerCommand(operation, payload, owner, store),
 	);
 	state.disposeKnowledgeHierarchyClient?.();
 	state.disposeKnowledgeHierarchyClient = registerKnowledgeHierarchyClient(
 		pi,
-		createWorkerKnowledgeHierarchyClient(state.workerBridge),
+		createWorkerKnowledgeHierarchyClient(workerBridge),
 	);
-	await store.reconcileActive(writer);
+	await store.reconcileActive(writer, { recoverUndeliveredFeedback: true });
+	if (state.lifecycleEpoch !== epoch) {
+		state.disposeKnowledgeHierarchyClient?.();
+		state.disposeKnowledgeHierarchyClient = undefined;
+		store.unregisterActive(ctx.sessionManager.getSessionId());
+	}
 }
 
 /** Reconciles pending feedback after Pi persists a message event. */
@@ -418,6 +625,19 @@ async function handleSessionShutdown(
 	state: RuntimeState,
 	ctx: ExtensionContext,
 ): Promise<void> {
+	state.sessionActive = false;
+	state.initialization = undefined;
+	state.lifecycleEpoch += 1;
+	disposeWaitTerminalInput(state);
+	state.activeUiPromptDepth = 0;
+	state.pendingCtrlBConsume = false;
+	state.inManualShortcutDispatch = false;
+	await disposeCurrentRootRuntime(state);
+	if (state.pendingInitializations.size > 0) {
+		await Promise.allSettled([...state.pendingInitializations]);
+		disposeWaitTerminalInput(state);
+		await disposeCurrentRootRuntime(state);
+	}
 	if (state.workerBridge !== undefined) {
 		try {
 			await state.workerBridge.request("owner_stopping", {});
@@ -426,33 +646,79 @@ async function handleSessionShutdown(
 			state.disposeKnowledgeHierarchyClient = undefined;
 			state.workerStore?.unregisterActive(ctx.sessionManager.getSessionId());
 		}
+	}
+}
+
+async function disposeCurrentRootRuntime(state: RuntimeState): Promise<void> {
+	const rootRuntime = state.rootRuntime;
+	if (rootRuntime === undefined) {
 		return;
 	}
-	if (state.rootRuntime !== undefined) {
-		const rootRuntime = state.rootRuntime;
-		rootRuntime.management?.dispose();
-		// Root disposal closes recovery admission before joining closure and admitted work.
-		await rootRuntime.recoveries.closeAndDrain(() =>
-			recoverRootShutdown({
-				coordinator: rootRuntime.coordinator,
-				store: rootRuntime.store,
-				owner: rootRuntime.owner,
-			}),
-		);
-		rootRuntime.store.unregisterActive(rootRuntime.owner.ownerPiSessionId);
+	rootRuntime.dispose();
+	// Root disposal closes recovery admission before joining closure and admitted work.
+	await rootRuntime.recoveries.closeAndDrain(() =>
+		recoverRootShutdown({
+			coordinator: rootRuntime.coordinator,
+			store: rootRuntime.store,
+			owner: rootRuntime.owner,
+		}),
+	);
+	rootRuntime.store.unregisterActive(rootRuntime.owner.ownerPiSessionId);
+	if (state.rootRuntime === rootRuntime) {
 		state.rootRuntime = undefined;
 	}
+}
+
+async function ensureRootRuntime(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	state: RuntimeState,
+): Promise<RootRuntime> {
+	if (!state.sessionActive) {
+		throw new SubagentToolError(
+			"start_failed",
+			"Subagent runtime was shut down",
+		);
+	}
+	if (
+		state.rootRuntime !== undefined &&
+		!state.rootRuntime.feedbackDelivery.isDisposed()
+	) {
+		return state.rootRuntime;
+	}
+	const epoch = state.lifecycleEpoch;
+	const runtime = await createRootRuntime(pi, ctx, state);
+	if (!state.sessionActive || state.lifecycleEpoch !== epoch) {
+		runtime.dispose();
+		runtime.store.unregisterActive(runtime.owner.ownerPiSessionId);
+		throw new SubagentToolError(
+			"start_failed",
+			"Subagent runtime was shut down during initialization",
+		);
+	}
+	if (
+		state.rootRuntime === undefined ||
+		state.rootRuntime.feedbackDelivery.isDisposed()
+	) {
+		state.rootRuntime = runtime;
+	}
+	if (state.rootRuntime !== runtime) {
+		runtime.dispose();
+		runtime.store.unregisterActive(runtime.owner.ownerPiSessionId);
+	}
+	return state.rootRuntime;
 }
 
 /** Registers non-blocking new-session acceptance. */
 function registerStartTool(
 	pi: ExtensionAPI,
 	resolveState: RuntimeStateResolver,
+	description: string,
 ): RegisteredDescription {
 	return registerTool(pi, {
 		name: "subagent_start",
 		label: "Start subagent",
-		description: START_DESCRIPTION,
+		description,
 		parameters: SubagentStartParameters,
 		prepareArguments: parseSubagentStartRequest,
 		renderCall: renderSubagentStartCall,
@@ -471,9 +737,9 @@ function registerStartTool(
 						signal,
 					);
 				}
-				state.rootRuntime ??= await createRootRuntime(pi, ctx, state);
-				const result = await state.rootRuntime.coordinator.start(
-					state.rootRuntime.owner,
+				const rootRuntime = await ensureRootRuntime(pi, ctx, state);
+				const result = await rootRuntime.coordinator.start(
+					rootRuntime.owner,
 					request,
 					{
 						...(signal === undefined ? {} : { signal }),
@@ -483,8 +749,8 @@ function registerStartTool(
 				return {
 					kind: "ok",
 					result,
-					evidence: state.rootRuntime.coordinator.acceptedPresentationEvidence(
-						state.rootRuntime.owner,
+					evidence: rootRuntime.coordinator.acceptedPresentationEvidence(
+						rootRuntime.owner,
 						result.sessionId,
 					),
 				};
@@ -497,11 +763,12 @@ function registerStartTool(
 function registerSteerTool(
 	pi: ExtensionAPI,
 	resolveState: RuntimeStateResolver,
+	description: string,
 ): RegisteredDescription {
 	return registerTool(pi, {
 		name: "subagent_steer",
 		label: "Steer subagent",
-		description: STEER_DESCRIPTION,
+		description,
 		parameters: SubagentSteerParameters,
 		renderCall: renderSubagentSteerCall,
 		renderResult: renderSubagentSteerResult,
@@ -519,9 +786,9 @@ function registerSteerTool(
 						signal,
 					);
 				}
-				state.rootRuntime ??= await createRootRuntime(pi, ctx, state);
-				const result = await state.rootRuntime.coordinator.steer(
-					state.rootRuntime.owner,
+				const rootRuntime = await ensureRootRuntime(pi, ctx, state);
+				const result = await rootRuntime.coordinator.steer(
+					rootRuntime.owner,
 					request,
 					{
 						...(signal === undefined ? {} : { signal }),
@@ -531,8 +798,8 @@ function registerSteerTool(
 				return {
 					kind: "ok",
 					result,
-					evidence: state.rootRuntime.coordinator.acceptedPresentationEvidence(
-						state.rootRuntime.owner,
+					evidence: rootRuntime.coordinator.acceptedPresentationEvidence(
+						rootRuntime.owner,
 						result.sessionId,
 					),
 				};
@@ -545,12 +812,13 @@ function registerSteerTool(
 function registerWaitTool(
 	pi: ExtensionAPI,
 	resolveState: RuntimeStateResolver,
+	parameters: typeof SubagentWaitParameters | typeof SubagentWaitSyncParameters,
 ): RegisteredDescription {
 	return registerTool(pi, {
 		name: "subagent_wait",
 		label: "Wait for subagents",
 		description: WAIT_DESCRIPTION,
-		parameters: SubagentWaitParameters,
+		parameters,
 		renderCall: renderSubagentWaitCall,
 		renderResult: renderSubagentWaitResult,
 		execute: async (...args) => {
@@ -568,19 +836,30 @@ function registerWaitTool(
 					);
 					return response;
 				}
-				state.rootRuntime ??= await createRootRuntime(pi, ctx, state);
-				const result = await executeRootWait({
-					coordinator: state.rootRuntime.coordinator,
-					owner: state.rootRuntime.owner,
+				const rootRuntime = await ensureRootRuntime(pi, ctx, state);
+				if (isChildAgentEnvironment()) {
+					const result = await executeRootWait({
+						coordinator: rootRuntime.coordinator,
+						owner: rootRuntime.owner,
+						request,
+						execution: { toolCallId, requestId: toolCallId },
+						signal,
+					});
+					const evidence = rootRuntime.coordinator.takeWaitEvidence(toolCallId);
+					return evidence === undefined
+						? { kind: "ok", result }
+						: { kind: "ok", result, evidence };
+				}
+				return await executeRootWaitWithBackground({
+					pi,
+					hasUI: ctx.hasUI,
+					state,
+					coordinator: rootRuntime.coordinator,
+					owner: rootRuntime.owner,
 					request,
 					execution: { toolCallId, requestId: toolCallId },
 					signal,
 				});
-				const evidence =
-					state.rootRuntime.coordinator.takeWaitEvidence(toolCallId);
-				return evidence === undefined
-					? { kind: "ok", result }
-					: { kind: "ok", result, evidence };
 			});
 		},
 	});
@@ -591,12 +870,15 @@ function registerQueryTool(
 	pi: ExtensionAPI,
 	resolveState: RuntimeStateResolver,
 	completeSimple: AuxiliaryLlmCompletion,
+	parameters:
+		| typeof SubagentQueryParameters
+		| typeof SubagentQuerySyncParameters,
 ): RegisteredDescription {
 	return registerTool(pi, {
 		name: "subagent_query",
 		label: "Query subagent session",
 		description: QUERY_DESCRIPTION,
-		parameters: SubagentQueryParameters,
+		parameters,
 		renderCall: renderSubagentQueryCall,
 		renderResult: renderSubagentQueryResult,
 		execute: (...args) =>
@@ -612,7 +894,7 @@ async function executeQueryTool(
 	args: RegisteredToolExecuteArgs,
 ): Promise<AgentToolResult<unknown>> {
 	const startedAt = performance.now();
-	const [, rawParams, signal, , ctx] = args;
+	const [toolCallId, rawParams, signal, onUpdate, ctx] = args;
 	const request = parseSubagentQueryRequest(rawParams);
 	try {
 		const state = await resolveState();
@@ -623,43 +905,60 @@ async function executeQueryTool(
 				"Subagent queries are unavailable",
 			);
 		}
-		const branchResponse = await loadQueryBranch(
-			pi,
-			ctx,
-			state,
-			request.sessionId,
-		);
-		if (branchResponse.kind === "failed") {
-			throw new SubagentToolError(
-				branchResponse.failure.code,
-				branchResponse.failure.message,
-			);
-		}
 		const modelConfig = config.query?.model;
-		const result = await executeSubagentQuery({
-			completeSimple,
-			ctx,
-			pi,
-			branchEntries: branchResponse.branch,
-			question: request.question,
-			systemPrompt: config.query?.systemPrompt ?? QUERY_SYSTEM_PROMPT,
-			currentThinkingLevel: pi.getThinkingLevel(),
-			...(modelConfig === undefined ? {} : { modelConfig }),
-			...(signal === undefined ? {} : { signal }),
-		});
-		if (result.kind === "issue") {
-			throw new SubagentToolError("query_failed", result.issue);
-		}
-		return {
-			content: [{ type: "text", text: result.answer }],
-			details: {
-				answer: result.answer,
-				elapsedMs: performance.now() - startedAt,
-			},
+		const runQuery = async (
+			taskSignal: AbortSignal | undefined,
+		): Promise<AgentToolResult<unknown>> => {
+			const branchResponse = await loadQueryBranch(
+				pi,
+				ctx,
+				state,
+				request.sessionId,
+			);
+			if (branchResponse.kind === "failed") {
+				throw new SubagentToolError(
+					branchResponse.failure.code,
+					branchResponse.failure.message,
+				);
+			}
+			const result = await executeSubagentQuery({
+				completeSimple,
+				ctx,
+				pi,
+				branchEntries: branchResponse.branch,
+				question: request.question,
+				systemPrompt: config.query?.systemPrompt ?? QUERY_SYSTEM_PROMPT,
+				currentThinkingLevel: pi.getThinkingLevel(),
+				...(modelConfig === undefined ? {} : { modelConfig }),
+				...(taskSignal === undefined ? {} : { signal: taskSignal }),
+			});
+			if (result.kind === "issue") {
+				throw new SubagentToolError("query_failed", result.issue);
+			}
+			return {
+				content: [{ type: "text", text: result.answer }],
+				details: {
+					answer: result.answer,
+					elapsedMs: performance.now() - startedAt,
+				},
+			};
 		};
+		if (state.workerBridge !== undefined || isChildAgentEnvironment()) {
+			return await runQuery(signal);
+		}
+		return await runQueryWithBackgroundSupport({
+			pi,
+			ctx,
+			toolCallId,
+			request,
+			signal,
+			onUpdate,
+			runQuery,
+		});
 	} catch (error) {
-		if (signal?.aborted && error === readCancellationError(signal)) {
-			throw error;
+		if (signal?.aborted) {
+			const cancellation = readCancellationError(signal);
+			throw error === cancellation ? error : cancellation;
 		}
 		if (error instanceof SubagentToolError) {
 			throw error;
@@ -687,11 +986,8 @@ async function loadRootQueryBranch(
 	state: RuntimeState,
 	sessionId: number,
 ) {
-	state.rootRuntime ??= await createRootRuntime(pi, ctx, state);
-	return state.rootRuntime.queryBranches.load(
-		state.rootRuntime.owner,
-		sessionId,
-	);
+	const rootRuntime = await ensureRootRuntime(pi, ctx, state);
+	return rootRuntime.queryBranches.load(rootRuntime.owner, sessionId);
 }
 
 /** Races root feedback with one serialized exact wait cancellation transition. */
@@ -749,6 +1045,60 @@ function registerTool(
 	return registeredDefinition;
 }
 
+/** Updates registered tool descriptions and schemas when session interactivity changes. */
+function syncSubagentToolDefinitionsForMode(
+	pi: ExtensionAPI,
+	state: RuntimeState,
+): void {
+	const interactiveRoot = state.hideWaitTool;
+	if (state.registrations === undefined) {
+		return;
+	}
+	const modeChanged = state.registeredInteractiveRootMode !== interactiveRoot;
+	state.registeredInteractiveRootMode = interactiveRoot;
+	const { start, steer, wait, query } = state.registrations;
+	syncSubagentBackgroundSchemas(pi, interactiveRoot, wait, query);
+	if (modeChanged && state.config?.startDescription === undefined) {
+		start.description = interactiveRoot
+			? START_DESCRIPTION
+			: START_WAIT_DESCRIPTION;
+		registerPackageTool(pi, start);
+	}
+	if (modeChanged && state.config?.steerDescription === undefined) {
+		steer.description = interactiveRoot
+			? STEER_DESCRIPTION
+			: STEER_WAIT_DESCRIPTION;
+		registerPackageTool(pi, steer);
+	}
+}
+
+/** Publishes wait and query parameters according to each tool’s effective execution policy. */
+function syncSubagentBackgroundSchemas(
+	pi: ExtensionAPI,
+	interactiveRoot: boolean,
+	wait: RegisteredToolDefinition,
+	query: RegisteredToolDefinition,
+): void {
+	const bg = getBackgroundTaskCoordinator(pi);
+	const waitParams =
+		interactiveRoot && (bg?.isEnabledForTool("subagent_wait") ?? true)
+			? SubagentWaitParameters
+			: SubagentWaitSyncParameters;
+	const queryParams =
+		interactiveRoot && bg?.isEnabledForTool("subagent_query")
+			? SubagentQueryParameters
+			: SubagentQuerySyncParameters;
+	for (const [tool, parameters] of [
+		[wait, waitParams],
+		[query, queryParams],
+	] as const) {
+		if (tool.parameters !== parameters) {
+			tool.parameters = parameters as RegisteredToolDefinition["parameters"];
+			registerPackageTool(pi, tool);
+		}
+	}
+}
+
 /** Executes one operation and preserves stable failure details for tool_result. */
 async function executeTool(
 	toolCallId: string,
@@ -757,7 +1107,7 @@ async function executeTool(
 	operation: (
 		state: RuntimeState,
 		config: SubagentsConfig,
-	) => Promise<AgentOperationResponse>,
+	) => Promise<AgentOperationResponse | DirectWaitToolResult>,
 ): Promise<AgentToolResult<unknown>> {
 	let state: RuntimeState | undefined;
 	try {
@@ -771,6 +1121,9 @@ async function executeTool(
 			);
 		}
 		const response = await operation(state, config);
+		if (response.kind === "direct") {
+			return response.toolResult;
+		}
 		if (response.kind === "failed") {
 			throw new SubagentToolError(
 				response.failure.code,
@@ -836,11 +1189,25 @@ async function createRootRuntime(
 	ctx: ExtensionContext,
 	state: Pick<
 		RuntimeState,
-		"childStartupConfig" | "recordChildStartupAttempt" | "extensionArgs"
+		| "childStartupConfig"
+		| "recordChildStartupAttempt"
+		| "extensionArgs"
+		| "rootRuntime"
 	>,
 ): Promise<RootRuntime> {
 	const owner = ownerFromContext(ctx);
-	const writer = createActiveWriter(pi, ctx, owner);
+	let rootRuntimeRef: RootRuntime | undefined;
+	const feedbackDelivery = createRootFeedbackDelivery(
+		pi,
+		() => rootRuntimeRef !== undefined && state.rootRuntime === rootRuntimeRef,
+	);
+	const isChild = isChildAgentEnvironment();
+	const writer = createActiveWriter(
+		pi,
+		ctx,
+		owner,
+		!isChild && ctx.hasUI ? feedbackDelivery.deliverLive : undefined,
+	);
 	const bridge = new RootRuntimeBridge();
 	let supervisor: InvocationSupervisor | undefined;
 	const store = createRootSessionStore(bridge, () => supervisor);
@@ -874,34 +1241,140 @@ async function createRootRuntime(
 	});
 	addReconstructedSessions(catalog, await store.reconstructActive(writer));
 	coordinator.registerOwner(owner);
-	const footerConfig =
-		ctx.mode === "tui" ? await readFooterConfig() : undefined;
-	const management =
-		ctx.mode === "tui"
-			? createRootManagementRuntime({
-					pi,
-					ctx,
-					presentationEvents: pi.events,
-					owner,
-					catalog,
-					coordinator,
-					supervisor,
-					sessionSnapshots,
-					showCacheHitRate:
-						footerConfig?.kind === "enabled" &&
-						footerConfig.config.showCacheHitRate,
-				})
-			: undefined;
-	return {
+	const runtime = await finalizeRootRuntime({
+		pi,
+		ctx,
 		owner,
 		writer,
 		store,
+		catalog,
 		coordinator,
 		supervisor,
 		recoveries,
 		queryBranches,
-		...(management === undefined ? {} : { management }),
+		sessionSnapshots,
+		feedbackDelivery,
+		isChild,
+	});
+	rootRuntimeRef = runtime;
+	return runtime;
+}
+
+async function finalizeRootRuntime(options: {
+	readonly pi: ExtensionAPI;
+	readonly ctx: ExtensionContext;
+	readonly owner: OwnerIdentity;
+	readonly writer: ActiveOwnerSessionWriter;
+	readonly store: SessionStore;
+	readonly catalog: SessionCatalog;
+	readonly coordinator: SubagentCoordinator;
+	readonly supervisor: InvocationSupervisor;
+	readonly recoveries: RuntimeFailureRecoveryTracker;
+	readonly queryBranches: QueryBranchAccess;
+	readonly sessionSnapshots: SessionSnapshotLoader;
+	readonly feedbackDelivery: RootFeedbackDelivery;
+	readonly isChild: boolean;
+}): Promise<RootRuntime> {
+	const management = await createRootManagementIfTui({
+		pi: options.pi,
+		ctx: options.ctx,
+		owner: options.owner,
+		catalog: options.catalog,
+		coordinator: options.coordinator,
+		supervisor: options.supervisor,
+		sessionSnapshots: options.sessionSnapshots,
+	});
+	return assembleRootRuntime({
+		pi: options.pi,
+		owner: options.owner,
+		writer: options.writer,
+		store: options.store,
+		catalog: options.catalog,
+		coordinator: options.coordinator,
+		supervisor: options.supervisor,
+		recoveries: options.recoveries,
+		queryBranches: options.queryBranches,
+		feedbackDelivery: options.feedbackDelivery,
+		isChild: options.isChild,
+		management,
+	});
+}
+
+function assembleRootRuntime(options: {
+	readonly pi: ExtensionAPI;
+	readonly owner: OwnerIdentity;
+	readonly writer: ActiveOwnerSessionWriter;
+	readonly store: SessionStore;
+	readonly catalog: SessionCatalog;
+	readonly coordinator: SubagentCoordinator;
+	readonly supervisor: InvocationSupervisor;
+	readonly recoveries: RuntimeFailureRecoveryTracker;
+	readonly queryBranches: QueryBranchAccess;
+	readonly feedbackDelivery: RootFeedbackDelivery;
+	readonly isChild: boolean;
+	readonly management: RootManagementRuntime | undefined;
+}): RootRuntime {
+	const unsubscribeActiveCount = options.isChild
+		? undefined
+		: subscribeActiveSubagentCount(options.pi, options.coordinator, () =>
+				options.feedbackDelivery.isDisposed(),
+			);
+	const unsubscribeControlChannels = options.isChild
+		? undefined
+		: subscribeSubagentControlChannels({
+				pi: options.pi,
+				coordinator: options.coordinator,
+				catalog: options.catalog,
+				owner: options.owner,
+				feedbackDelivery: options.feedbackDelivery,
+				isDisposed: () => options.feedbackDelivery.isDisposed(),
+			});
+	return {
+		owner: options.owner,
+		writer: options.writer,
+		store: options.store,
+		coordinator: options.coordinator,
+		supervisor: options.supervisor,
+		recoveries: options.recoveries,
+		queryBranches: options.queryBranches,
+		feedbackDelivery: options.feedbackDelivery,
+		...(options.management === undefined
+			? {}
+			: { management: options.management }),
+		dispose(): void {
+			options.feedbackDelivery.dispose();
+			unsubscribeActiveCount?.();
+			unsubscribeControlChannels?.();
+			options.management?.dispose();
+		},
 	};
+}
+
+async function createRootManagementIfTui(options: {
+	readonly pi: ExtensionAPI;
+	readonly ctx: ExtensionContext;
+	readonly owner: OwnerIdentity;
+	readonly catalog: SessionCatalog;
+	readonly coordinator: SubagentCoordinator;
+	readonly supervisor: InvocationSupervisor;
+	readonly sessionSnapshots: SessionSnapshotLoader;
+}): Promise<RootManagementRuntime | undefined> {
+	if (options.ctx.mode !== "tui") {
+		return undefined;
+	}
+	const footerConfig = await readFooterConfig();
+	return createRootManagementRuntime({
+		pi: options.pi,
+		ctx: options.ctx,
+		presentationEvents: options.pi.events,
+		owner: options.owner,
+		catalog: options.catalog,
+		coordinator: options.coordinator,
+		supervisor: options.supervisor,
+		sessionSnapshots: options.sessionSnapshots,
+		showCacheHitRate:
+			footerConfig.kind === "enabled" && footerConfig.config.showCacheHitRate,
+	});
 }
 
 /** Creates the root supervisor while retaining the coordinator callback cycle. */
@@ -1056,6 +1529,9 @@ function createRootManagementRuntime(options: {
 		showCacheHitRate: options.showCacheHitRate,
 		readSessionTotals: (sessionId) =>
 			requestUsageSessionTotals(options.pi, sessionId),
+		abortSession: async (key) => {
+			await options.coordinator.abortSessionByKey(key);
+		},
 	});
 	return {
 		projection,
@@ -1346,6 +1822,7 @@ function createActiveWriter(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	owner: OwnerIdentity,
+	deliverLive?: (feedback: SubagentFeedback) => void,
 ): ActiveOwnerSessionWriter {
 	return {
 		owner,
@@ -1353,7 +1830,14 @@ function createActiveWriter(
 		appendJournal: (record: JournalRecord) => {
 			pi.appendEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, record);
 		},
-		appendHistory: (feedback: SubagentFeedback) => {
+		appendHistory: (
+			feedback: SubagentFeedback,
+			options?: HistoryDeliveryOptions,
+		) => {
+			if (options?.live === true && deliverLive !== undefined) {
+				deliverLive(feedback);
+				return;
+			}
 			const message = createHistoryMessage(feedback);
 			pi.sendMessage(
 				{

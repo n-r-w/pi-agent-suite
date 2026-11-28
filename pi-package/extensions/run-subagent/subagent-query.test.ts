@@ -20,9 +20,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { AGENT_SUITE_DIR_ENV } from "../../shared/agent-suite-storage";
+import { getOrCreateBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator";
 import { publishRuntimeProjectedReplacements } from "../../shared/context-projection";
 import { registerKnowledgeContextRuntime } from "../../shared/knowledge-runtime";
 import { USAGE_EVENT_RECORD_CHANNEL } from "../../shared/usage-events";
+import { runQueryWithBackgroundSupport } from "./background-integration";
 import type { SubagentQueryModelConfig } from "./entry-config";
 import { executeSubagentQuery } from "./subagent-query";
 
@@ -431,5 +433,74 @@ describe("executeSubagentQuery", () => {
 			issue: "The query returned no answer",
 		});
 		expect(cancelled).rejects.toBe(reason);
+	});
+
+	test("identifies concurrent background queries in out-of-order answers and failures", async () => {
+		const pi = createPi();
+		const sentMessages: Array<{
+			readonly content: unknown;
+			readonly details: unknown;
+		}> = [];
+		(
+			pi as unknown as {
+				sendMessage: (message: {
+					readonly content: unknown;
+					readonly details: unknown;
+				}) => void;
+			}
+		).sendMessage = (message) => {
+			sentMessages.push(message);
+		};
+		(
+			pi as unknown as {
+				on: (event: string, handler: unknown) => () => void;
+			}
+		).on = () => () => {};
+		getOrCreateBackgroundTaskCoordinator(pi);
+
+		const query = (
+			toolCallId: string,
+			runQuery: Parameters<typeof runQueryWithBackgroundSupport>[0]["runQuery"],
+		) =>
+			runQueryWithBackgroundSupport({
+				pi,
+				ctx: {
+					...createContext(),
+					hasUI: true,
+					signal: undefined,
+				} as unknown as ExtensionContext,
+				toolCallId,
+				request: { sessionId: 7, question: "Explain detail", background: true },
+				signal: undefined,
+				onUpdate: undefined,
+				runQuery,
+			});
+		const pending = Promise.withResolvers<never>();
+		const failure = await query("first", () => pending.promise);
+		const answer = await query("second", async () => ({
+			content: [{ type: "text", text: "Detailed answer line 1\nLine 2" }],
+			details: {},
+		}));
+		pending.reject(new Error("query failed"));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(sentMessages).toHaveLength(2);
+		for (const [index, handle] of [answer, failure].entries()) {
+			const notice = handle.content[0];
+			if (notice?.type !== "text") {
+				throw new Error("Missing query handle");
+			}
+			const { taskId } = JSON.parse(notice.text) as { taskId: string };
+			const header = String(sentMessages[index]?.content).split("\n")[0];
+			expect(header).toContain(taskId);
+			expect(header).toContain("#7");
+		}
+		expect(sentMessages[1]?.content).toContain("query failed");
+		expect(
+			(sentMessages[0]?.details as { readonly summary?: string }).summary,
+		).toBe("Detailed answer line 1\nLine 2");
+		expect(sentMessages[0]?.content).toContain(
+			"Detailed answer line 1\nLine 2",
+		);
 	});
 });

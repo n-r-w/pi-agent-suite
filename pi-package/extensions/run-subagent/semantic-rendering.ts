@@ -315,6 +315,21 @@ export function renderSubagentWaitResult(
 			theme,
 		);
 	}
+	if (outcome === "backgrounded") {
+		return renderWaitCard(
+			[
+				{ value: formatIds(ids), role: "primary" },
+				{ value: "backgrounded", role: "metadata" },
+			],
+			{
+				label: "Result:",
+				text: "Wait detached; subagents are still running.",
+				color: "muted",
+			},
+			options.expanded,
+			theme,
+		);
+	}
 	const evidence = readWaitEvidence(result.details);
 	return evidence === undefined
 		? new Container()
@@ -363,7 +378,7 @@ export const renderSubagentFeedback: MessageRenderer<unknown> = (
 	}
 	const background =
 		feedback.status === "success" ? "toolSuccessBg" : "toolErrorBg";
-	const box = new Box(options.outputPad, 0, (text) =>
+	const box = new Box(options.outputPad, 1, (text) =>
 		theme.bg(background, text),
 	);
 	box.addChild(renderDirectFeedback(feedback, options.expanded, theme));

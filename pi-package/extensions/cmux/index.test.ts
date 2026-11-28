@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	createEventBus,
+	type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import { RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL } from "../../shared/background-tasks/contracts";
+import { getOrCreateBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator";
 import {
 	CHILD_AGENT_PROCESS_ENV,
 	CHILD_AGENT_PROCESS_ENV_VALUE,
@@ -99,7 +104,8 @@ function createToolResultEvent(
 
 /** Creates the ExtensionAPI fake needed to invoke registered lifecycle handlers. */
 function createExtensionApiFake(options?: {
-	readonly execResult?: ExecResultFake;
+	readonly execResult?: ExecResultFake | undefined;
+	readonly events?: ExtensionAPI["events"] | undefined;
 }): ExtensionApiFake {
 	const handlers: RegisteredHandler[] = [];
 	const execCalls: ExecCall[] = [];
@@ -113,6 +119,8 @@ function createExtensionApiFake(options?: {
 	return {
 		handlers,
 		execCalls,
+		events: options?.events,
+		sendMessage(): void {},
 		on(eventName: string, handler: unknown): void {
 			handlers.push({ eventName, handler });
 		},
@@ -124,7 +132,7 @@ function createExtensionApiFake(options?: {
 			execCalls.push({ command, args, options: commandOptions });
 			return execResult;
 		},
-	} as ExtensionApiFake;
+	} as unknown as ExtensionApiFake;
 }
 
 /** Creates a session context fake for invalid-config notifications. */
@@ -197,18 +205,18 @@ async function writeConfig(agentDir: string, config: unknown): Promise<void> {
 
 /** Registers the cmux extension and starts one deterministic run. */
 async function registerAndStartRun(options?: {
-	readonly env?: NodeJS.ProcessEnv;
-	readonly execResult?: ExecResultFake;
+	readonly env?: NodeJS.ProcessEnv | undefined;
+	readonly execResult?: ExecResultFake | undefined;
+	readonly events?: ExtensionAPI["events"] | undefined;
 }): Promise<{
 	readonly pi: ExtensionApiFake;
 	readonly now: { current: number };
 }> {
 	const now = { current: STARTED_AT };
-	const pi = createExtensionApiFake(
-		options?.execResult === undefined
-			? undefined
-			: { execResult: options.execResult },
-	);
+	const pi = createExtensionApiFake({
+		execResult: options?.execResult,
+		events: options?.events,
+	});
 	cmux(pi, { env: options?.env ?? {}, now: () => now.current });
 	await getRegisteredHandler(pi, "agent_start")({}, createSessionContextFake());
 
@@ -521,5 +529,195 @@ describe("cmux", () => {
 				).resolves.toBeUndefined();
 			});
 		}
+	});
+
+	test("skips cmux notify while a background task is active and notifies once callback turn completes", async () => {
+		await withIsolatedAgentDir(async () => {
+			const events = createEventBus();
+			const { pi, now } = await registerAndStartRun({ events });
+			const coordinator = getOrCreateBackgroundTaskCoordinator(pi);
+			const handle = coordinator.registerImmediateBackgroundTask({
+				toolCallId: "call-1",
+				toolName: "bash",
+				label: "sleep 1",
+				abortController: new AbortController(),
+			});
+
+			await finishSuccessfulRun(pi, now, STARTED_AT + 1_000);
+			expect(pi.execCalls).toEqual([]);
+
+			handle.settleBackground({
+				status: "completed",
+				durationMs: 250,
+				content: "done",
+			});
+
+			await getRegisteredHandler(pi, "agent_start")(
+				{},
+				createSessionContextFake(),
+			);
+			await finishSuccessfulRun(pi, now, STARTED_AT + 2_000);
+			expect(pi.execCalls).toEqual([
+				{
+					command: "cmux",
+					args: [
+						"notify",
+						"--title",
+						"Pi",
+						"--subtitle",
+						"Task Complete",
+						"--body",
+						"Finished in 1s",
+					],
+					options: { timeout: 5_000 },
+				},
+			]);
+		});
+	});
+
+	test("skips cmux notify while active subagents are running and notifies once subagent count drops to 0", async () => {
+		await withIsolatedAgentDir(async () => {
+			const events = createEventBus();
+			let activeSubagents = 1;
+			events.on(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, (data: unknown) => {
+				if (typeof data === "object" && data !== null && "count" in data) {
+					(data as { count: number }).count = activeSubagents;
+				}
+			});
+
+			const { pi, now } = await registerAndStartRun({ events });
+			await finishSuccessfulRun(pi, now, STARTED_AT + 1_000);
+			expect(pi.execCalls).toEqual([]);
+
+			activeSubagents = 0;
+			await getRegisteredHandler(pi, "agent_start")(
+				{},
+				createSessionContextFake(),
+			);
+			await finishSuccessfulRun(pi, now, STARTED_AT + 2_000);
+			expect(pi.execCalls).toEqual([
+				{
+					command: "cmux",
+					args: [
+						"notify",
+						"--title",
+						"Pi",
+						"--subtitle",
+						"Task Complete",
+						"--body",
+						"Finished in 1s",
+					],
+					options: { timeout: 5_000 },
+				},
+			]);
+		});
+	});
+
+	test("still skips cmux notify on aborted or error runs when async work count is 0", async () => {
+		await withIsolatedAgentDir(async () => {
+			const events = createEventBus();
+			const { pi, now } = await registerAndStartRun({ events });
+			now.current = STARTED_AT + 1_000;
+
+			await getRegisteredHandler(pi, "agent_end")(
+				createAgentEndEvent("aborted"),
+				createSessionContextFake(),
+			);
+			await getRegisteredHandler(pi, "agent_end")(
+				createAgentEndEvent("error"),
+				createSessionContextFake(),
+			);
+			expect(pi.execCalls).toEqual([]);
+		});
+	});
+
+	test("suppresses double cmux notify when the last background task finishes before callback turn completes", async () => {
+		await withIsolatedAgentDir(async () => {
+			const events = createEventBus();
+			const coordinator = getOrCreateBackgroundTaskCoordinator(
+				createExtensionApiFake({ events }),
+			);
+			const { pi, now } = await registerAndStartRun({ events });
+
+			const handle = coordinator.registerImmediateBackgroundTask({
+				toolCallId: "cmux-race-1",
+				toolName: "bash",
+				label: "build",
+				abortController: new AbortController(),
+			});
+			handle.settleBackground({
+				status: "completed",
+				durationMs: 10,
+				content: "done",
+			});
+
+			// Turn 1's agent_end sees 0 active tasks, yet callback follow-up turn is still pending -> skip notify #1.
+			await finishSuccessfulRun(pi, now, STARTED_AT + 1_000);
+			expect(pi.execCalls).toEqual([]);
+
+			// Callback turn runs agent_start + agent_end -> notifies ONCE.
+			await getRegisteredHandler(pi, "agent_start")(
+				{},
+				createSessionContextFake(),
+			);
+			await finishSuccessfulRun(pi, now, STARTED_AT + 2_000);
+			expect(pi.execCalls).toHaveLength(1);
+		});
+	});
+
+	test("notifies on current and next completed run when Alt+Up dequeues a pending callback before agent_settled", async () => {
+		await withIsolatedAgentDir(async () => {
+			const events = createEventBus();
+			const bgPi = createExtensionApiFake({ events });
+			const coordinator = getOrCreateBackgroundTaskCoordinator(bgPi);
+			const { pi, now } = await registerAndStartRun({ events });
+
+			await getRegisteredHandler(bgPi, "agent_start")(
+				{},
+				createSessionContextFake(),
+			);
+			await getRegisteredHandler(bgPi, "message_start")(
+				{ type: "message_start", message: { role: "user", content: "run" } },
+				{},
+			);
+
+			const handle = coordinator.registerImmediateBackgroundTask({
+				toolCallId: "cmux-dequeue-1",
+				toolName: "bash",
+				label: "build",
+				abortController: new AbortController(),
+			});
+			handle.settleBackground({
+				status: "completed",
+				durationMs: 10,
+				content: "done",
+			});
+
+			// User presses Alt+Up (dequeue) before agent_end -> agent_end defers, then agent_settled settles -> notifies for current turn.
+			await finishSuccessfulRun(pi, now, STARTED_AT + 1_000);
+			expect(pi.execCalls).toEqual([]);
+
+			await getRegisteredHandler(pi, "agent_settled")(
+				{ type: "agent_settled", aborted: false },
+				createSessionContextFake(),
+			);
+			expect(pi.execCalls).toHaveLength(1);
+
+			// Subsequent normal run notifies again on agent_end.
+			await getRegisteredHandler(pi, "agent_start")(
+				{},
+				createSessionContextFake(),
+			);
+			await getRegisteredHandler(bgPi, "agent_start")(
+				{},
+				createSessionContextFake(),
+			);
+			await getRegisteredHandler(bgPi, "message_start")(
+				{ type: "message_start", message: { role: "user", content: "next" } },
+				{},
+			);
+			await finishSuccessfulRun(pi, now, STARTED_AT + 2_000);
+			expect(pi.execCalls).toHaveLength(2);
+		});
 	});
 });

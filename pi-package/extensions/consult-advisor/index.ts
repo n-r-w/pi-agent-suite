@@ -1,7 +1,11 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import { env as processEnv } from "node:process";
 import { fileURLToPath } from "node:url";
-import type { AgentToolResult } from "@earendil-works/pi-agent-core";
+import type {
+	AgentToolResult,
+	AgentToolUpdateCallback,
+} from "@earendil-works/pi-agent-core";
 import type {
 	Api,
 	AssistantMessage,
@@ -15,6 +19,7 @@ import {
 	convertToLlm,
 	type ExtensionAPI,
 	type ExtensionContext,
+	type ExtensionToolContext,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -28,6 +33,17 @@ import {
 	withoutSystemMessages,
 } from "../../shared/auxiliary-llm";
 import { createAuxiliaryLlmSessionId } from "../../shared/auxiliary-llm-session";
+import type {
+	BackgroundCallbackMessagePayload,
+	BackgroundStartInfo,
+	BackgroundTaskOutcome,
+} from "../../shared/background-tasks/contracts.ts";
+import { getBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator.ts";
+import {
+	extractResultText,
+	runWithBackgroundSupport,
+} from "../../shared/background-tasks/runner.ts";
+import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
 import {
 	collectLoadedSkillRoots,
 	replayContextProjection,
@@ -51,10 +67,12 @@ import {
 import {
 	buildRetryConfig,
 	createRetryableExternalError,
+	isAbortError,
 	type RetryConfig,
 	validateRetryConfig,
 	withRetry,
 } from "../../shared/retry";
+import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
 import { truncateToolTextOutput } from "../../shared/tool-output-truncation";
 import { registerPackageTool } from "../../shared/tool-presentation/registry";
 import { publishUsageEvent } from "../../shared/usage-events";
@@ -78,6 +96,26 @@ const DEFAULT_ADVISOR_PROMPT_FILE = join(
 	"advisor.md",
 );
 
+const BASE_ADVISOR_DESCRIPTION =
+	"Ask an independent advisor a focused question. The advisor knows everything you know. " +
+	"Advisor CAN'T CALL TOOLS, ONLY ANSWER QUESTIONS." +
+	"REMEMBER: advisor is not a replacement for your own reasoning - it is a second opinion.";
+
+const BACKGROUND_ADVISOR_DESCRIPTION =
+	`${BASE_ADVISOR_DESCRIPTION} ` +
+	"Optionally set background=true to run immediately in the background, or wait_seconds to move to the background after waiting that many seconds.";
+
+const ConsultAdvisorSyncParameters = Type.Object(
+	{
+		question: Type.String({
+			description: "Focused question to ask the advisor",
+			minLength: 1,
+			maxLength: 8192,
+		}),
+	},
+	{ additionalProperties: false },
+);
+
 const ConsultAdvisorParameters = Type.Object(
 	{
 		question: Type.String({
@@ -85,6 +123,18 @@ const ConsultAdvisorParameters = Type.Object(
 			minLength: 1,
 			maxLength: 8192,
 		}),
+		background: Type.Optional(
+			Type.Boolean({
+				description:
+					"Run the advisor consultation immediately in the background and return a task handle; the final result arrives later as a callback message.",
+			}),
+		),
+		wait_seconds: Type.Optional(
+			Type.Number({
+				description:
+					"Foreground wait threshold in seconds before moving the consultation to the background (0 starts in the background immediately).",
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );
@@ -97,10 +147,13 @@ interface ConsultAdvisorDependencies {
 		context: Context,
 		options?: SimpleStreamOptions,
 	) => Promise<AssistantMessage>;
+	readonly env?: NodeJS.ProcessEnv | undefined;
 }
 
 interface ConsultAdvisorParams {
 	readonly question: string;
+	readonly background?: boolean | undefined;
+	readonly wait_seconds?: number | undefined;
 }
 
 interface ConsultAdvisorConfig {
@@ -137,6 +190,7 @@ interface ExecuteConsultAdvisorOptions {
 	readonly toolCallId: string;
 	readonly params: ConsultAdvisorParams;
 	readonly signal: AbortSignal | undefined;
+	readonly onUpdate?: AgentToolUpdateCallback<unknown> | undefined;
 	readonly ctx: AdvisorContext;
 	readonly currentThinkingLevel: unknown;
 	readonly loadedSkillRoots: readonly string[];
@@ -156,6 +210,7 @@ export default function consultAdvisor(
 	}
 	assertAdvisorPromptFileIsAbsolute();
 
+	const runtimeEnv = dependencies.env ?? processEnv;
 	const completeSimple = dependencies.completeSimple ?? defaultCompleteSimple;
 	let loadedSkillRoots: readonly string[] = [];
 	let contextFiles: readonly ProjectContextFile[] = [];
@@ -171,36 +226,133 @@ export default function consultAdvisor(
 			"Use consult_advisor for independent advice when the user or task requires a second opinion.",
 	});
 
-	const definition: ToolDefinition<typeof ConsultAdvisorParameters> = {
+	const isChild = isChildAgentProcess(runtimeEnv);
+	let advertisedBackground = !isChild;
+
+	const buildDefinition = (
+		includeBackground: boolean,
+	): ToolDefinition<
+		typeof ConsultAdvisorParameters | typeof ConsultAdvisorSyncParameters
+	> => ({
 		name: TOOL_NAME,
 		label: "Consult advisor",
-		description:
-			"Ask an independent advisor a focused question. The advisor knows everything you know. " +
-			"Advisor CAN'T CALL TOOLS, ONLY ANSWER QUESTIONS." +
-			"REMEMBER: advisor is not a replacement for your own reasoning - it is a second opinion.",
-		parameters: ConsultAdvisorParameters,
+		description: includeBackground
+			? BACKGROUND_ADVISOR_DESCRIPTION
+			: BASE_ADVISOR_DESCRIPTION,
+		parameters: includeBackground
+			? ConsultAdvisorParameters
+			: ConsultAdvisorSyncParameters,
 		executionMode: "sequential",
 		renderCall: renderConsultAdvisorCall,
-		renderResult: renderConsultAdvisorResult,
-		async execute(...[toolCallId, params, signal, _onUpdate, ctx]) {
-			return executeConsultAdvisor({
+		renderResult(result, renderOptions, theme, context) {
+			return renderConsultAdvisorResult(result, renderOptions, theme, {
+				...(context ?? {}),
+			});
+		},
+		execute(...[toolCallId, params, signal, onUpdate, ctx]) {
+			return executeAdvisorWithBackground({
 				pi,
+				runtimeEnv,
 				completeSimple,
 				toolCallId,
 				params: params as ConsultAdvisorParams,
 				signal,
-				ctx: ctx as AdvisorContext,
-				currentThinkingLevel: pi.getThinkingLevel(),
-				loadedSkillRoots,
-				contextFiles,
-				recordCost: (message) => {
-					publishUsageEvent(pi, "consult-advisor", message);
-				},
+				onUpdate,
+				ctx,
+				thinkingLevel: pi.getThinkingLevel(),
+				loadedSkillRoots: [...loadedSkillRoots],
+				contextFiles: [...contextFiles],
 			});
 		},
-	};
-	registerPackageTool(pi, definition);
+	});
+	pi.on("session_start", (_event, ctx) => {
+		const nextAdvertise =
+			!isChild &&
+			ctx.hasUI !== false &&
+			getBackgroundTaskCoordinator(pi)?.isEnabledForTool(TOOL_NAME) === true;
+		if (nextAdvertise !== advertisedBackground) {
+			advertisedBackground = nextAdvertise;
+			registerPackageTool(pi, buildDefinition(nextAdvertise));
+		}
+	});
+	registerPackageTool(pi, buildDefinition(advertisedBackground));
 	getAgentRuntimeComposition(pi).publishBaselineToolNames([TOOL_NAME]);
+}
+
+function executeAdvisorWithBackground(input: {
+	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
+	readonly completeSimple: NonNullable<
+		ConsultAdvisorDependencies["completeSimple"]
+	>;
+	readonly toolCallId: string;
+	readonly params: ConsultAdvisorParams;
+	readonly signal: AbortSignal | undefined;
+	readonly onUpdate: AgentToolUpdateCallback<unknown> | undefined;
+	readonly ctx: ExtensionToolContext;
+	readonly thinkingLevel: unknown;
+	readonly loadedSkillRoots: readonly string[];
+	readonly contextFiles: readonly ProjectContextFile[];
+}): Promise<AgentToolResult<unknown>> {
+	const label = normalizeTerminalDisplayText(input.params.question);
+	return runWithBackgroundSupport({
+		pi: input.pi,
+		ctx: input.ctx,
+		toolCallId: input.toolCallId,
+		toolName: TOOL_NAME,
+		label,
+		signal: input.signal,
+		onUpdate: input.onUpdate,
+		background: input.params.background,
+		waitSeconds: input.params.wait_seconds,
+		env: input.runtimeEnv,
+		executeTask: (taskSignal, update) =>
+			executeConsultAdvisor({
+				pi: input.pi,
+				completeSimple: input.completeSimple,
+				toolCallId: input.toolCallId,
+				params: input.params,
+				signal: taskSignal,
+				onUpdate: update,
+				ctx: input.ctx as AdvisorContext,
+				currentThinkingLevel: input.thinkingLevel,
+				loadedSkillRoots: input.loadedSkillRoots,
+				contextFiles: input.contextFiles,
+				recordCost: (message) => {
+					publishUsageEvent(input.pi, "consult-advisor", message);
+				},
+			}),
+		formatBackgroundResult: formatAdvisorBackgroundResult,
+		formatCallbackMessage: formatAdvisorCallbackMessage,
+	});
+}
+
+function formatAdvisorBackgroundResult(
+	info: BackgroundStartInfo<unknown>,
+): AgentToolResult<unknown> {
+	return {
+		content: [
+			{
+				type: "text",
+				text: `Tool "${TOOL_NAME}" (${info.label}) moved to background as task ${info.taskId} (${info.reason}, elapsed ${info.elapsedMs}ms).`,
+			},
+		],
+		details: undefined,
+	};
+}
+
+function formatAdvisorCallbackMessage(
+	outcome: BackgroundTaskOutcome<unknown>,
+): BackgroundCallbackMessagePayload {
+	const outputText =
+		outcome.result !== undefined
+			? extractResultText(outcome.result)
+			: (outcome.error ?? "(no output)");
+	const header = `[background:${outcome.taskId}] ${TOOL_NAME} (${outcome.label}) ${outcome.status} in ${outcome.durationMs}ms`;
+	return {
+		content: outputText.length > 0 ? `${header}\n\n${outputText}` : header,
+		summary: outputText,
+	};
 }
 
 /** Executes one advisor model call after strict config, prompt, and model validation. */
@@ -210,71 +362,37 @@ async function executeConsultAdvisor({
 	toolCallId,
 	params,
 	signal,
+	onUpdate,
 	ctx,
 	currentThinkingLevel,
 	loadedSkillRoots,
 	contextFiles,
 	recordCost,
 }: ExecuteConsultAdvisorOptions): Promise<AgentToolResult<unknown>> {
-	const configResult = await readAdvisorConfig();
-	if ("disabled" in configResult) {
-		return errorResult("consult-advisor is disabled.");
-	}
-	if ("issue" in configResult) {
-		reportIssue(ctx, configResult.issue);
-		return errorResult(configResult.issue);
-	}
-
-	const promptResult = await readAdvisorPrompt(configResult.config.promptFile);
-	if ("issue" in promptResult) {
-		reportIssue(ctx, promptResult.issue);
-		return errorResult(promptResult.issue);
-	}
-
-	const runtimeResult = await resolveAdvisorRuntime(
-		ctx,
-		configResult.config.model?.id,
-		configResult.config.model?.thinking,
-		parseThinking(currentThinkingLevel),
-	);
-	if ("issue" in runtimeResult) {
-		reportIssue(ctx, runtimeResult.issue);
-		return errorResult(runtimeResult.issue);
-	}
-
-	const context = await buildAdvisorContext({
+	onUpdate?.({
+		content: [{ type: "text", text: "Consulting advisor..." }],
+		details: undefined,
+	});
+	const prepared = await prepareAdvisorExecution({
 		pi,
-		ctx,
-		advisorPrompt: promptResult.prompt,
-		question: params.question,
 		toolCallId,
+		params,
+		signal,
+		ctx,
+		currentThinkingLevel,
 		loadedSkillRoots,
 		contextFiles,
 	});
-	if (!doesAdvisorInputFitContextWindow(context, runtimeResult.runtime.model)) {
-		return errorResult(ADVISOR_CONTEXT_TOO_LARGE_ERROR);
-	}
-
-	const effectiveThinking = runtimeResult.thinking;
-	const options = buildAdvisorOptions(
-		effectiveThinking,
-		signal,
-		runtimeResult.runtime,
-		createAuxiliaryLlmSessionId(),
-	);
-	if (configResult.config.debugPayloadFile !== undefined) {
-		await writeDebugPayload(configResult.config.debugPayloadFile, {
-			context,
-			options,
-		});
+	if ("error" in prepared) {
+		return prepared.error;
 	}
 
 	const answer = await executeAdvisorModelWithRetry({
 		completeSimple,
-		runtime: runtimeResult.runtime,
-		context,
-		options,
-		retry: configResult.config.retry,
+		runtime: prepared.runtime,
+		context: prepared.context,
+		options: prepared.options,
+		retry: prepared.retry,
 		recordCost,
 	});
 	if ("issue" in answer) {
@@ -292,6 +410,85 @@ async function executeConsultAdvisor({
 	return {
 		content: [{ type: "text", text: output.content }],
 		details: output.details,
+	};
+}
+
+async function prepareAdvisorExecution(input: {
+	readonly pi: ExtensionAPI;
+	readonly toolCallId: string;
+	readonly params: ConsultAdvisorParams;
+	readonly signal: AbortSignal | undefined;
+	readonly ctx: AdvisorContext;
+	readonly currentThinkingLevel: unknown;
+	readonly loadedSkillRoots: readonly string[];
+	readonly contextFiles: readonly ProjectContextFile[];
+}): Promise<
+	| {
+			readonly runtime: AdvisorRuntime;
+			readonly context: Context;
+			readonly options: SimpleStreamOptions;
+			readonly retry: RetryConfig;
+	  }
+	| { readonly error: AgentToolResult<unknown> }
+> {
+	assertAdvisorSignalNotAborted(input.signal);
+	const configResult = await readAdvisorConfig();
+	if ("disabled" in configResult) {
+		return { error: errorResult("consult-advisor is disabled.") };
+	}
+	if ("issue" in configResult) {
+		reportIssue(input.ctx, configResult.issue);
+		return { error: errorResult(configResult.issue) };
+	}
+
+	const promptResult = await readAdvisorPrompt(configResult.config.promptFile);
+	if ("issue" in promptResult) {
+		reportIssue(input.ctx, promptResult.issue);
+		return { error: errorResult(promptResult.issue) };
+	}
+
+	const runtimeResult = await resolveAdvisorRuntime(
+		input.ctx,
+		configResult.config.model?.id,
+		configResult.config.model?.thinking,
+		parseThinking(input.currentThinkingLevel),
+	);
+	if ("issue" in runtimeResult) {
+		reportIssue(input.ctx, runtimeResult.issue);
+		return { error: errorResult(runtimeResult.issue) };
+	}
+
+	const context = await buildAdvisorContext({
+		pi: input.pi,
+		ctx: input.ctx,
+		advisorPrompt: promptResult.prompt,
+		question: input.params.question,
+		toolCallId: input.toolCallId,
+		loadedSkillRoots: input.loadedSkillRoots,
+		contextFiles: input.contextFiles,
+	});
+	if (!doesAdvisorInputFitContextWindow(context, runtimeResult.runtime.model)) {
+		return { error: errorResult(ADVISOR_CONTEXT_TOO_LARGE_ERROR) };
+	}
+
+	const options = buildAdvisorOptions(
+		runtimeResult.thinking,
+		input.signal,
+		runtimeResult.runtime,
+		createAuxiliaryLlmSessionId(),
+	);
+	if (configResult.config.debugPayloadFile !== undefined) {
+		await writeDebugPayload(configResult.config.debugPayloadFile, {
+			context,
+			options,
+		});
+	}
+	assertAdvisorSignalNotAborted(input.signal);
+	return {
+		runtime: runtimeResult.runtime,
+		context,
+		options,
+		retry: configResult.config.retry,
 	};
 }
 
@@ -723,6 +920,11 @@ async function executeAdvisorModelWithRetry({
 			{ retry, signal: options.signal },
 		);
 	} catch (error) {
+		if (options.signal?.aborted === true) {
+			throw isAbortError(error)
+				? error
+				: toAdvisorAbortError(options.signal.reason);
+		}
 		return { issue: `Advisor request failed: ${formatError(error)}` };
 	}
 }
@@ -738,7 +940,11 @@ function getAdvisorResponseText(message: AssistantMessage): string {
 
 /** Creates a standard tool result for advisor execution failures. */
 function errorResult(message: string): AgentToolResult<unknown> {
-	return { content: [{ type: "text", text: message }], details: undefined };
+	return {
+		content: [{ type: "text", text: message }],
+		details: undefined,
+		isError: true,
+	};
 }
 
 /** Reports an issue scoped only to consult-advisor. */
@@ -776,4 +982,25 @@ function parseThinking(value: unknown): Thinking | undefined {
 /** Converts unknown failures into safe diagnostics. */
 function formatError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/** Throws an AbortError when the active advisor AbortSignal has aborted. */
+function assertAdvisorSignalNotAborted(signal: AbortSignal | undefined): void {
+	if (signal?.aborted === true) {
+		throw toAdvisorAbortError(signal.reason);
+	}
+}
+
+/** Normalizes an abort reason into an Error whose name is AbortError. */
+function toAdvisorAbortError(reason: unknown): Error {
+	if (isAbortError(reason)) {
+		return reason as Error;
+	}
+	if (reason instanceof Error) {
+		return new DOMException(reason.message, "AbortError");
+	}
+	if (typeof reason === "string" && reason.length > 0) {
+		return new DOMException(reason, "AbortError");
+	}
+	return new DOMException("Operation aborted", "AbortError");
 }

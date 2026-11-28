@@ -54,6 +54,7 @@ Details: [advisor](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extens
 
 ### Also included
 
+- Background tool execution (`Ctrl+B`, configurable wait thresholds, and session-resuming callbacks) for `bash`, `subagent_wait`, `subagent_query`, `convene_council`, `consult_advisor`, `describe_image`, and generated MCP tools.
 - Project rules from `.pi/rules` and project knowledge that persists across sessions.
 - `/usage` with cache and estimated-cost statistics per agent and model.
 - `/prompt` for building a structured request, and `/ask` for a one-off question that stays out of the session.
@@ -168,6 +169,7 @@ Both participants use the current model by default. To compare two different mod
 | [`system-prompt`](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extensions/system-prompt.md) | Enabled | Replaces Pi's base system prompt with a Markdown template. |
 | [`model-aliases`](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extensions/model-aliases.md) | Optional config | Defines model aliases that every model setting of the suite accepts. |
 | [`mcp-wrapper`](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extensions/mcp-wrapper.md) | No MCP tools until configured | Registers tools of MCP servers; a server can stay hidden until the model opens its toolset, and the agent gets only its allowed tools. |
+| [`background-tools`](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extensions/background-tools.md) | Enabled | Moves long-running tool calls to the background and resumes the session via callback when they finish. |
 | [`enable-tools`](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extensions/enable-tools.md) | Enabled | Enables built-in tools such as `grep`, `find`, and `ls`. |
 | [`structured-prompt`](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extensions/structured-prompt.md) | Enabled | Adds `/prompt` and `Ctrl+Alt+P` for building a structured request. |
 | [`ask-llm`](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extensions/ask-llm.md) | Enabled | Adds `/ask` for a one-off question that is not saved to the session. |

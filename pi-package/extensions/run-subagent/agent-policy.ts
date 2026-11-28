@@ -154,6 +154,7 @@ export function publishPromptContribution(
 	pi: ExtensionAPI,
 	maxDepth: number,
 	extensionDescription: string,
+	shouldHideWaitTool?: () => boolean,
 ): void {
 	const composition = getAgentRuntimeComposition(pi);
 	composition.setSubagentsContribution({
@@ -172,12 +173,13 @@ export function publishPromptContribution(
 			}),
 	});
 	composition.setRestrictiveToolFilter("subagent-depth", (toolNames) =>
-		filterSubagentTools(
+		filterSubagentTools({
 			toolNames,
-			composition.getSelectedAgentContribution()?.agent,
-			readProcessDepth(pi),
+			sessionAgent: composition.getSelectedAgentContribution()?.agent,
+			depth: readProcessDepth(pi),
 			maxDepth,
-		),
+			hideWaitTool: shouldHideWaitTool?.() ?? false,
+		}),
 	);
 }
 
@@ -347,21 +349,30 @@ function buildSubagentsPrompt(
 	return promptParts.join("\n\n");
 }
 
-/** Filters all three subagent tools through depth and selected-agent policy. */
+interface FilterSubagentToolsOptions {
+	readonly toolNames: readonly string[];
+	readonly sessionAgent: SelectedAgentRuntimeInfo | undefined;
+	readonly depth: number;
+	readonly maxDepth: number;
+	readonly hideWaitTool: boolean;
+}
+
+/** Filters all subagent tools through depth, interactive-root visibility, and selected-agent policy. */
 function filterSubagentTools(
-	toolNames: readonly string[],
-	sessionAgent: SelectedAgentRuntimeInfo | undefined,
-	depth: number,
-	maxDepth: number,
+	options: FilterSubagentToolsOptions,
 ): readonly string[] {
+	const { toolNames, sessionAgent, depth, maxDepth, hideWaitTool } = options;
 	const depthFiltered =
 		depth >= maxDepth
 			? toolNames.filter((name) => !SUBAGENT_TOOL_NAME_SET.has(name))
 			: toolNames;
+	const waitFiltered = hideWaitTool
+		? depthFiltered.filter((name) => name !== "subagent_wait")
+		: depthFiltered;
 	if (sessionAgent?.tools === undefined) {
-		return depthFiltered;
+		return waitFiltered;
 	}
-	return depthFiltered.filter(
+	return waitFiltered.filter(
 		(name) =>
 			!SUBAGENT_TOOL_NAME_SET.has(name) || sessionAgent.tools?.includes(name),
 	);

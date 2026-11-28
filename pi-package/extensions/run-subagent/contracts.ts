@@ -95,6 +95,22 @@ export const SubagentSteerParameters = Type.Object(
 	{ additionalProperties: false },
 );
 
+/** Declares the sync query request schema without background parameters. */
+export const SubagentQuerySyncParameters = Type.Object(
+	{
+		sessionId: Type.Integer({
+			description: "Session ID returned by subagent_start",
+			minimum: 1,
+		}),
+		question: Type.String({
+			description: "Question about specified subagent session",
+			minLength: 1,
+			maxLength: 4096,
+		}),
+	},
+	{ additionalProperties: false },
+);
+
 /** Declares the exact public query request boundary. */
 export const SubagentQueryParameters = Type.Object(
 	{
@@ -106,6 +122,37 @@ export const SubagentQueryParameters = Type.Object(
 			description: "Question about specified subagent session",
 			minLength: 1,
 			maxLength: 4096,
+		}),
+		background: Type.Optional(
+			Type.Boolean({
+				description:
+					"Run immediately in the background and deliver result via callback when finished.",
+			}),
+		),
+		wait_seconds: Type.Optional(
+			Type.Number({
+				description:
+					"Optional foreground wait threshold in seconds before moving to background (0 = immediate).",
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
+
+/** Declares the sync wait request schema without background parameters. */
+export const SubagentWaitSyncParameters = Type.Object(
+	{
+		sessionIds: Type.Array(Type.Integer({ minimum: 1 }), {
+			description: "List of unique session IDs returned by subagent_start",
+			minItems: 1,
+			maxItems: 64,
+			uniqueItems: true,
+		}),
+		timeout: Type.Integer({
+			description:
+				"Maximum wait time in seconds. Tool returns as soon as feedback arrives, so a large timeout costs nothing. Timeout does not stop or change subagents.",
+			minimum: 1,
+			maximum: 3600,
 		}),
 	},
 	{ additionalProperties: false },
@@ -126,6 +173,18 @@ export const SubagentWaitParameters = Type.Object(
 			minimum: 1,
 			maximum: 3600,
 		}),
+		background: Type.Optional(
+			Type.Boolean({
+				description:
+					"Detach wait immediately without stopping subagents; subagent completion still wakes the session via callback.",
+			}),
+		),
+		wait_seconds: Type.Optional(
+			Type.Number({
+				description:
+					"Optional foreground wait threshold in seconds before detaching wait to background without stopping subagents (0 = immediate).",
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );
@@ -228,29 +287,56 @@ export function parseSubagentSteerRequest(
 export function parseSubagentQueryRequest(
 	value: unknown,
 ): SubagentQueryRequest {
-	if (!isExactRecord(value, ["sessionId", "question"])) {
+	if (
+		!hasExactKeys(
+			value,
+			["sessionId", "question"],
+			["background", "wait_seconds"],
+		)
+	) {
 		throw invalidRequest("subagent_query requires sessionId and question");
 	}
 	const sessionId = value["sessionId"];
 	const question = value["question"];
+	const background = value["background"];
+	const waitSeconds = value["wait_seconds"];
 	if (
 		typeof sessionId !== "number" ||
 		!Number.isInteger(sessionId) ||
 		sessionId <= 0 ||
 		typeof question !== "string" ||
-		!hasNonWhitespaceCodePoint(question)
+		!hasNonWhitespaceCodePoint(question) ||
+		(background !== undefined && typeof background !== "boolean") ||
+		!isValidOptionalWaitSeconds(waitSeconds)
 	) {
 		throw invalidRequest("subagent_query request fields are invalid");
 	}
-	return { sessionId, question };
+	return {
+		sessionId,
+		question,
+		...(background !== undefined ? { background } : {}),
+		...(waitSeconds !== undefined ? { wait_seconds: waitSeconds } : {}),
+	};
 }
 
 /** Validates and narrows an unknown wait request once at the tool boundary. */
 export function parseSubagentWaitRequest(value: unknown): SubagentWaitRequest {
-	if (!Check(SubagentWaitParameters, value)) {
+	if (
+		!Check(SubagentWaitParameters, value) ||
+		!isValidOptionalWaitSeconds(value.wait_seconds)
+	) {
 		throw invalidRequest("subagent_wait request fields are invalid");
 	}
 	return value;
+}
+
+function isValidOptionalWaitSeconds(
+	value: unknown,
+): value is number | undefined {
+	return (
+		value === undefined ||
+		(typeof value === "number" && Number.isFinite(value) && value >= 0)
+	);
 }
 
 /** Validates one normal result returned through the runtime IPC bridge. */

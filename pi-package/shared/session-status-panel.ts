@@ -186,20 +186,33 @@ function getSessionStatusPanelController(
 		return slot.holder.controller;
 	}
 
+	let unsubscribe: (() => void) | undefined;
 	const holder: SessionStatusPanelHolder = {
 		controller: undefined,
 		stale: false,
 	};
 	holder.controller = new SessionStatusPanelController(() => {
 		holder.stale = true;
+		if (typeof unsubscribe === "function") {
+			unsubscribe();
+			unsubscribe = undefined;
+		}
 	});
 	holderByPi.set(pi, holder);
 
 	/** Replies to future requests from other extensions with this holder. */
 	if (typeof pi.events?.on === "function") {
-		pi.events.on(CONTROLLER_REQUEST_CHANNEL, (data: unknown) => {
-			(data as ControllerSlot).holder = holder;
-		});
+		const maybeUnsubscribe: unknown = pi.events.on(
+			CONTROLLER_REQUEST_CHANNEL,
+			(data: unknown) => {
+				if (!holder.stale) {
+					(data as ControllerSlot).holder = holder;
+				}
+			},
+		);
+		if (typeof maybeUnsubscribe === "function") {
+			unsubscribe = maybeUnsubscribe as () => void;
+		}
 	}
 
 	return holder.controller;

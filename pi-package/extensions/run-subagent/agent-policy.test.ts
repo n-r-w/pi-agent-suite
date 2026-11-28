@@ -571,4 +571,97 @@ describe("effective callable-agent policy", () => {
 			},
 		});
 	});
+
+	test("hides subagent_wait when shouldHideWaitTool returns true even if selected agent lists it", async () => {
+		const previousDepth = process.env[SUBAGENT_DEPTH_ENV];
+		const previousAgentId = process.env[SUBAGENT_AGENT_ID_ENV];
+		delete process.env[SUBAGENT_DEPTH_ENV];
+		delete process.env[SUBAGENT_AGENT_ID_ENV];
+		let hideWaitTool = true;
+		let activeTools = [
+			"read",
+			"subagent_start",
+			"subagent_steer",
+			"subagent_wait",
+			"subagent_query",
+		];
+		let beforeAgentStart:
+			| ((event: unknown, ctx: unknown) => Promise<unknown>)
+			| undefined;
+		const pi = {
+			events: { emit: () => undefined, on: () => () => {} },
+			on: (eventName: string, handler: typeof beforeAgentStart) => {
+				if (eventName === "before_agent_start") {
+					beforeAgentStart = handler;
+				}
+			},
+			getActiveTools: () => [...activeTools],
+			setActiveTools: (toolNames: string[]) => {
+				activeTools = [...toolNames];
+			},
+		} as unknown as ExtensionAPI;
+
+		try {
+			const composition = getAgentRuntimeComposition(pi);
+			composition.setSelectedAgentContribution({
+				prompt: "Main agent",
+				tools: [
+					"read",
+					"subagent_start",
+					"subagent_steer",
+					"subagent_wait",
+					"subagent_query",
+				],
+				agent: {
+					id: "Main",
+					tools: [
+						"read",
+						"subagent_start",
+						"subagent_steer",
+						"subagent_wait",
+						"subagent_query",
+					],
+				},
+			});
+			publishPromptContribution(
+				pi,
+				1,
+				"Shared extension guidance",
+				() => hideWaitTool,
+			);
+			expect(activeTools).toEqual([
+				"read",
+				"subagent_start",
+				"subagent_steer",
+				"subagent_query",
+			]);
+
+			hideWaitTool = false;
+			if (beforeAgentStart === undefined) {
+				throw new Error("runtime composition handler was not registered");
+			}
+			await beforeAgentStart(
+				{ systemPrompt: "Base", systemPromptOptions: { sections: {} } },
+				{ cwd: "/tmp" },
+			);
+			expect(activeTools).toEqual([
+				"read",
+				"subagent_start",
+				"subagent_steer",
+				"subagent_wait",
+				"subagent_query",
+			]);
+		} finally {
+			if (previousDepth === undefined) {
+				delete process.env[SUBAGENT_DEPTH_ENV];
+			} else {
+				process.env[SUBAGENT_DEPTH_ENV] = previousDepth;
+			}
+			if (previousAgentId === undefined) {
+				delete process.env[SUBAGENT_AGENT_ID_ENV];
+			} else {
+				process.env[SUBAGENT_AGENT_ID_ENV] = previousAgentId;
+			}
+		}
+	});
 });

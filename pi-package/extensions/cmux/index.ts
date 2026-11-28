@@ -18,6 +18,13 @@ import {
 	getSuiteConfigLocation,
 	isFileNotFoundError,
 } from "../../shared/agent-suite-storage";
+import {
+	recordAgentStart,
+	registerAsyncCompletionTracker,
+	resetAsyncCompletionTracker,
+	runCompletionNotificationGate,
+	runSettledCompletionNotificationGate,
+} from "../../shared/background-tasks/coordinator";
 import { isChildAgentProcess } from "../../shared/child-agent-environment";
 
 /** Suite directory owned only by this extension. */
@@ -87,8 +94,11 @@ export default function cmux(
 	const runtimeEnv = dependencies?.env ?? processEnv;
 	const now = dependencies?.now ?? Date.now;
 	let runState = createEmptyRunState(now());
+	let deferredForSettled = false;
 
 	pi.on("session_start", async (_event, ctx) => {
+		deferredForSettled = false;
+		resetAsyncCompletionTracker(pi);
 		const config = await readCmuxConfig();
 		if (config.kind === "invalid") {
 			reportConfigIssue(ctx as CmuxSessionContext, config.issue);
@@ -96,6 +106,8 @@ export default function cmux(
 	});
 
 	pi.on("agent_start", async () => {
+		deferredForSettled = false;
+		recordAgentStart(pi);
 		runState = createEmptyRunState(now());
 	});
 
@@ -103,20 +115,57 @@ export default function cmux(
 		collectToolResult(runState, event);
 	});
 
-	pi.on("agent_end", async (event) => {
-		if (isChildAgentProcess(runtimeEnv) || !isCompletedAgentRun(event)) {
-			return;
-		}
-
-		const config = await readCmuxConfig();
-		if (config.kind === "invalid" || !config.config.enabled) {
-			return;
-		}
-
-		const durationMs = now() - runState.startedAt;
-		const body = summarizeSuccess(runState, durationMs);
-		await sendNotification(pi, body);
+	pi.on("agent_end", async (event, ctx) => {
+		deferredForSettled = false;
+		const config = await runCompletionNotificationGate({
+			pi,
+			ctx,
+			event,
+			isCompletedRun:
+				!isChildAgentProcess(runtimeEnv) && isCompletedAgentRun(event),
+			readConfig: () => readCmuxConfig(),
+			onPendingCallbackDefer: () => {
+				deferredForSettled = true;
+			},
+		});
+		await trySendCmuxNotification(pi, config, runState, now);
 	});
+
+	pi.on("agent_settled", async (event, ctx) => {
+		const hasDeferredNotification = deferredForSettled;
+		deferredForSettled = false;
+		const config = await runSettledCompletionNotificationGate({
+			pi,
+			ctx,
+			event,
+			isAllowedProcess: !isChildAgentProcess(runtimeEnv),
+			hasDeferredNotification,
+			readConfig: () => readCmuxConfig(),
+		});
+		await trySendCmuxNotification(pi, config, runState, now);
+	});
+
+	registerAsyncCompletionTracker(pi);
+}
+
+/** Sends a cmux notification only when configuration gating permits notification. */
+async function trySendCmuxNotification(
+	pi: ExtensionAPI,
+	config: CmuxConfigResult | undefined,
+	runState: RunState,
+	now: () => number,
+): Promise<void> {
+	if (
+		config === undefined ||
+		config.kind === "invalid" ||
+		!config.config.enabled
+	) {
+		return;
+	}
+
+	const durationMs = now() - runState.startedAt;
+	const body = summarizeSuccess(runState, durationMs);
+	await sendNotification(pi, body);
 }
 
 /** Creates an empty run state for one agent run start time. */

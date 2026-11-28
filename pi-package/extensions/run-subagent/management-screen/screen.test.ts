@@ -377,6 +377,9 @@ function createScreen(
 		readonly readSessionTotals?: (
 			sessionId: string,
 		) => { cost: number; tokens: number } | undefined;
+		readonly abortSession?: (
+			key: ProjectionNode["key"],
+		) => Promise<void> | void;
 	} = {},
 ) {
 	initTheme(undefined, false);
@@ -407,6 +410,9 @@ function createScreen(
 		retained,
 		toolsExpanded: options.toolsExpanded ?? false,
 		outputPad: 1,
+		...(options.abortSession === undefined
+			? {}
+			: { abortSession: options.abortSession }),
 		showCacheHitRate: options.showCacheHitRate ?? false,
 		readSessionTotals: options.readSessionTotals ?? (() => undefined),
 		notify: (message) => notifications.push(message),
@@ -2281,5 +2287,41 @@ describe("management screen", () => {
 			renderRequests: requestsBefore,
 			requestsBefore,
 		});
+	});
+
+	test("stops the selected active subagent on Ctrl+X and hides stop hint on terminal nodes", async () => {
+		const abortedKeys: ProjectionNode["key"][] = [];
+		const activeNode = selectedNode();
+		const activeFixture = createScreen({
+			node: activeNode,
+			abortSession: (key) => {
+				abortedKeys.push(key);
+			},
+		});
+		const activeRendered = activeFixture.screen
+			.render(120)
+			.map(stripVTControlCharacters)
+			.join("\n");
+		expect(activeRendered).toContain("Ctrl+X");
+
+		activeFixture.screen.handleInput("\x18");
+		await settleSubmission();
+		expect(abortedKeys).toEqual([activeNode.key]);
+
+		const terminalFixture = createScreen({
+			node: { ...selectedNode(), state: "terminal-success" },
+			abortSession: (key) => {
+				abortedKeys.push(key);
+			},
+		});
+		const terminalRendered = terminalFixture.screen
+			.render(120)
+			.map(stripVTControlCharacters)
+			.join("\n");
+		expect(terminalRendered).not.toContain("Ctrl+X");
+
+		terminalFixture.screen.handleInput("\x18");
+		await settleSubmission();
+		expect(abortedKeys).toHaveLength(1);
 	});
 });

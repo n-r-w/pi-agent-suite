@@ -23,12 +23,20 @@ export const SUBAGENT_HISTORY_CUSTOM_TYPE = "subagents-feedback";
 
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
+/** Delivery options distinguishing live completion callbacks from startup reconciliation. */
+export interface HistoryDeliveryOptions {
+	readonly live?: boolean;
+}
+
 /** Provides the sole public Pi writer for one active owner process. */
 export interface ActiveOwnerSessionWriter {
 	readonly owner: OwnerIdentity;
 	readonly sessionManager: ReadonlySessionManager;
 	appendJournal(record: JournalRecord): void;
-	appendHistory(feedback: SubagentFeedback): void;
+	appendHistory(
+		feedback: SubagentFeedback,
+		options?: HistoryDeliveryOptions,
+	): void;
 }
 
 /** Routes writes to an active owner process without creating a second writer. */
@@ -165,7 +173,7 @@ export class SessionStore implements OwnerSessionStore {
 					feedback.feedbackId,
 				)
 			) {
-				writer.appendHistory(feedback);
+				writer.appendHistory(feedback, { live: true });
 			}
 			return;
 		}
@@ -241,13 +249,16 @@ export class SessionStore implements OwnerSessionStore {
 	}
 
 	/** Reconciles an active owner through its sole ExtensionAPI writer. */
-	public reconcileActive(writer: ActiveOwnerSessionWriter): Promise<void> {
+	public reconcileActive(
+		writer: ActiveOwnerSessionWriter,
+		options?: { readonly recoverUndeliveredFeedback?: boolean },
+	): Promise<void> {
 		return this.serializeReconciliation(writer.owner.ownerPiSessionId, () =>
 			this.reconcileEntries(
 				() => writer.sessionManager.getBranch(),
 				(record) => writer.appendJournal(record),
 				(feedback) => writer.appendHistory(feedback),
-				false,
+				options?.recoverUndeliveredFeedback ?? false,
 			),
 		);
 	}
@@ -303,7 +314,7 @@ export class SessionStore implements OwnerSessionStore {
 	public async reconstructActive(
 		writer: ActiveOwnerSessionWriter,
 	): Promise<readonly LogicalSession[]> {
-		await this.reconcileActive(writer);
+		await this.reconcileActive(writer, { recoverUndeliveredFeedback: true });
 		const visitedSessions = new Set([writer.owner.ownerSessionFile]);
 		const folded = this.fold(writer.sessionManager.getBranch());
 		const branches = await Promise.all(

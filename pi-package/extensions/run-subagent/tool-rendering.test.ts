@@ -477,11 +477,16 @@ describe("Subagents semantic rendering", () => {
 			if (component === undefined) {
 				throw new Error("semantic feedback renderer rejected valid details");
 			}
-			return component.render(100).join("\n");
+			return component.render(100);
 		};
 
-		expect(renderFeedback("success")).toContain("<toolSuccessBg>");
-		expect(renderFeedback("failure")).toContain("<toolErrorBg>");
+		const successLines = renderFeedback("success");
+		const blankSuccessPadding = `<toolSuccessBg>${" ".repeat(100)}</toolSuccessBg>`;
+		expect(successLines.length).toBeGreaterThanOrEqual(3);
+		expect(successLines[0]).toBe(blankSuccessPadding);
+		expect(successLines.at(-1)).toBe(blankSuccessPadding);
+		expect(successLines.join("\n")).toContain("<toolSuccessBg>");
+		expect(renderFeedback("failure").join("\n")).toContain("<toolErrorBg>");
 	});
 
 	test("uses one semantic color contract across tool and feedback headers", () => {
@@ -1023,5 +1028,60 @@ describe("Subagents semantic rendering", () => {
 			"Error: first",
 			"\tsecond  third",
 		]);
+	});
+
+	test("renders backgrounded subagent_wait and subagent_query cards and handles null inputs", () => {
+		const waitNullCall = renderSubagentWaitCall(
+			null,
+			PLAIN_THEME,
+			createToolRenderContext({ args: null, expanded: false, isError: false }),
+		).render(80);
+		expect(waitNullCall.length).toBeGreaterThan(0);
+
+		const waitNullResult = renderSubagentWaitResult(
+			{ content: [], details: null },
+			{ expanded: false, isPartial: false },
+			PLAIN_THEME,
+			createToolRenderContext({ args: null, expanded: false, isError: false }),
+		).render(80);
+		expect(waitNullResult).toEqual([]);
+
+		const waitBgRendered = renderTool({
+			name: "subagent_wait",
+			args: { sessionIds: [1, 2], timeout: 60 },
+			result: {
+				content: [],
+				details: { outcome: "backgrounded", reason: "manual", elapsedMs: 120 },
+			},
+			expanded: false,
+		});
+		expect(waitBgRendered.result.join("\n")).toContain("backgrounded");
+		expect(waitBgRendered.result.join("\n")).toContain("Wait detached");
+
+		const queryNullCall = renderSubagentQueryCall(
+			null,
+			PLAIN_THEME,
+			createToolRenderContext({ args: null, expanded: false, isError: false }),
+		).render(80);
+		expect(queryNullCall.length).toBeGreaterThan(0);
+
+		const queryBgRendered = renderTool({
+			name: "subagent_query",
+			args: { sessionId: 1, question: "What happened?" },
+			result: {
+				content: [],
+				details: {
+					backgrounded: true,
+					taskId: "bg-1",
+					reason: "explicit",
+					elapsedMs: 5,
+				},
+			},
+			expanded: false,
+		});
+		expect(queryBgRendered.call.join("\n")).toContain("backgrounded (bg-1)");
+		expect(queryBgRendered.call.join("\n")).toContain(
+			"Running in background...",
+		);
 	});
 });

@@ -26,7 +26,7 @@ import {
 	type ScrollThumb,
 } from "../../../shared/tui/scroll-indicator";
 import type { UsageSessionTotals } from "../../../shared/usage-read-broker";
-import type { InvocationMetadata, LogicalSession } from "../domain";
+import type { InvocationMetadata, LogicalSession, SessionKey } from "../domain";
 import { errorMessage } from "../error-message";
 import type { LiveAgentStatus } from "../live-status";
 import type { ManagementProjectionView, ProjectionNode } from "../projection";
@@ -135,6 +135,7 @@ interface ManagementScreenOptions {
 		sessionId: string,
 	) => UsageSessionTotals | undefined;
 	readonly notify: (message: string) => void;
+	readonly abortSession?: (key: SessionKey) => Promise<void> | void;
 	readonly close: () => void;
 }
 
@@ -331,6 +332,22 @@ export class ManagementScreen implements Component, Focusable {
 		this.editor.dispose();
 	}
 
+	/** Stops the currently selected active subagent when Ctrl+X is pressed. */
+	private handleAbortSelected(): boolean {
+		const abortSession = this.options.abortSession;
+		if (abortSession === undefined) {
+			return false;
+		}
+		const node = this.selectedActiveNode();
+		if (node === undefined) {
+			return false;
+		}
+		Promise.resolve(abortSession(node.key))
+			.then(() => this.options.source.refreshSelected())
+			.catch((error: unknown) => this.options.notify(errorMessage(error)));
+		return true;
+	}
+
 	/** Handles keys that must never leak into a focused child component. */
 	private handleGlobalInput(data: string): boolean {
 		if (matchesKey(data, Key.tab)) {
@@ -352,6 +369,9 @@ export class ManagementScreen implements Component, Focusable {
 		if (matchesKey(data, Key.ctrlAlt("s"))) {
 			this.options.close();
 			return true;
+		}
+		if (matchesKey(data, Key.ctrl("x"))) {
+			return this.handleAbortSelected();
 		}
 		if (!matchesKey(data, Key.escape)) {
 			return false;
@@ -1091,11 +1111,25 @@ export class ManagementScreen implements Component, Focusable {
 		if (onePane && this.narrowPane === "conversation") {
 			hints.push(rawKeyHint("Esc", "back"));
 		}
+		if (
+			this.options.abortSession !== undefined &&
+			this.selectedActiveNode() !== undefined
+		) {
+			hints.push(rawKeyHint("Ctrl+X", "stop"));
+		}
 		hints.push(
 			bindingHint(this.options.keybindings, "app.tools.expand", "tools"),
 			rawKeyHint("Ctrl+Alt+S", "close"),
 		);
 		return truncateToWidth(hints.filter(Boolean).join(" · "), width, "…");
+	}
+
+	/** Returns the currently selected projection node when it is active. */
+	private selectedActiveNode(): ProjectionNode | undefined {
+		const selected = this.hierarchy.getSelectedStableKey();
+		const node =
+			selected === null ? undefined : findProjectionNode(this.view, selected);
+		return node?.state === "active" ? node : undefined;
 	}
 }
 
@@ -1110,6 +1144,7 @@ interface ManagementScreenFactoryOptions {
 	readonly readSessionTotals: (
 		sessionId: string,
 	) => UsageSessionTotals | undefined;
+	readonly abortSession?: (key: SessionKey) => Promise<void> | void;
 }
 
 /** Creates one stable public custom-component factory for both TUI entries. */
@@ -1135,6 +1170,9 @@ export function createManagementScreenFactory(
 			showCacheHitRate: options.showCacheHitRate,
 			readSessionTotals: options.readSessionTotals,
 			notify: (message) => options.ctx.ui.notify(message, "error"),
+			...(options.abortSession === undefined
+				? {}
+				: { abortSession: options.abortSession }),
 			close: () => done(undefined),
 		});
 }

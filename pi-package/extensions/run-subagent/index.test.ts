@@ -42,6 +42,16 @@ import { createPersistedSession } from "../../../test/support/persisted-session"
 import { runPromptHandlers } from "../../../test/support/prompt-handlers";
 import type { AgentDefinition } from "../../shared/agent-registry";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
+import { DEFAULT_BACKGROUND_TASKS_CONFIG } from "../../shared/background-tasks/config";
+import {
+	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+	RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL,
+} from "../../shared/background-tasks/contracts";
+import { getOrCreateBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator";
+import {
+	CHILD_AGENT_PROCESS_ENV,
+	CHILD_AGENT_PROCESS_ENV_VALUE,
+} from "../../shared/child-agent-environment";
 import { getKnowledgeHierarchyClient } from "../../shared/knowledge-runtime";
 import {
 	SUBAGENT_OWNER_SESSION_ENV,
@@ -191,7 +201,14 @@ function createPiFake(
 			existing.push(handler);
 			handlers.set(eventName, existing);
 		},
-		registerTool: (tool: RegisteredToolLike) => tools.push(tool),
+		registerTool: (tool: RegisteredToolLike) => {
+			const idx = tools.findIndex((t) => t.name === tool.name);
+			if (idx >= 0) {
+				tools[idx] = tool;
+			} else {
+				tools.push(tool);
+			}
+		},
 		registerFlag: (name: string) => registeredFlags.push(name),
 		getFlag: (name: string) => options.flags?.get(name),
 		registerMessageRenderer: (
@@ -256,6 +273,9 @@ function createContext(
 		readonly mode?: ExtensionContext["mode"];
 		readonly model?: Model<Api>;
 		readonly onAuthRequest?: () => void;
+		readonly onTerminalInput?: (
+			handler: (data: string) => { consume?: boolean } | undefined,
+		) => () => void;
 		readonly providerAuth?: "resolved" | "missing" | "failing";
 		readonly setWidget?: (...args: unknown[]) => void;
 		readonly shutdown?: () => void;
@@ -273,6 +293,9 @@ function createContext(
 			custom: options.custom ?? (async () => undefined),
 			getToolsExpanded: () => false,
 			notify: () => undefined,
+			...(options.onTerminalInput === undefined
+				? {}
+				: { onTerminalInput: options.onTerminalInput }),
 			setStatus: () => undefined,
 			setWidget: options.setWidget ?? (() => undefined),
 		},
@@ -1650,6 +1673,7 @@ describe("subagents entry", () => {
 		const pi = createPiFake();
 		const ctx = {
 			...createContext(suiteDir, [], {
+				mode: "tui",
 				authenticated: true,
 				model: TEST_MODEL,
 			}),
@@ -1742,6 +1766,7 @@ describe("subagents entry", () => {
 		const pi = createPiFake();
 		const ctx = {
 			...createContext(suiteDir, [], {
+				mode: "tui",
 				authenticated: true,
 				model: TEST_MODEL,
 			}),
@@ -4332,3 +4357,1952 @@ function readOutcome(result: AgentToolResult<unknown> | undefined): unknown {
 	}
 	return undefined;
 }
+
+describe("M2 background wakeup, active count, query background, and wait detach", () => {
+	function writeWorkerAgent(): void {
+		writeFileSync(
+			join(suiteDir, "agent-selection", "agents", "Worker.md"),
+			"---\ntype: subagent\ndescription: Worker\n---\nInstructions",
+		);
+	}
+
+	function createAcceptance(id: string): InvocationAcceptance {
+		return {
+			invocationId: `inv-${id}`,
+			runtimeLeaseId: `lease-${id}`,
+			childPiSessionId: `child-${id}`,
+			childSessionDir: suiteDir,
+			childSessionFile: join(suiteDir, `child-${id}.jsonl`),
+			modelId: "openai/test-model",
+			thinking: "medium",
+			contextWindow: 128_000,
+		} as unknown as InvocationAcceptance;
+	}
+
+	test("delivers live root feedback with triggerTurn: true and configured deliverAs while keeping historical reconciliation silent", async () => {
+		writeWorkerAgent();
+		const parent = createPersistedSession(join(suiteDir, "hist-parent"), {
+			id: "owner-pi",
+			text: "seed",
+		});
+		const pendingSession: LogicalSession = {
+			key: { ownerPiSessionId: "owner-pi", ownerLocalSessionId: 9 },
+			childPiSessionId: "hist-child",
+			childSessionDir: join(suiteDir, "hist-child"),
+			childSessionFile: join(suiteDir, "hist-child", "session.jsonl"),
+			agentId: "Worker",
+			taskName: "Historical task",
+			creationOrder: 9,
+			invocationId: "inv-hist",
+			runtimeLeaseId: "lease-hist",
+			invocationMetadata: TEST_INVOCATION_METADATA,
+			state: "terminal-success",
+		};
+		parent.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+			kind: "session-accepted",
+			session: pendingSession,
+		});
+		parent.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+			kind: "terminal",
+			sessionKey: pendingSession.key,
+			invocationId: pendingSession.invocationId,
+			state: "terminal-success",
+			disposition: "pending",
+			feedback: {
+				feedbackId: "fb-hist",
+				invocationId: pendingSession.invocationId,
+				sessionKey: pendingSession.key,
+				status: "success",
+				output: "historical output",
+				presentation: {
+					agentId: "Worker",
+					taskName: "Historical task",
+					invocationMetadata: TEST_INVOCATION_METADATA,
+				},
+			},
+		});
+
+		const pi = createPiFake();
+		const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi, {
+			config: { ...DEFAULT_BACKGROUND_TASKS_CONFIG, deliverAs: "nextTurn" },
+		});
+		expect(bgCoordinator.getConfig().deliverAs).toBe("nextTurn");
+
+		const ctx = {
+			...createContext(suiteDir, [], {
+				mode: "tui",
+				authenticated: true,
+				model: TEST_MODEL,
+			}),
+			sessionManager: parent,
+		} as ExtensionContext;
+
+		let capturedCoordinator: SubagentCoordinator | undefined;
+		const originalRegisterOwner = SubagentCoordinator.prototype.registerOwner;
+		const registerOwnerSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"registerOwner",
+		).mockImplementation(function (
+			this: SubagentCoordinator,
+			owner: OwnerIdentity,
+		) {
+			capturedCoordinator = this;
+			return originalRegisterOwner.call(this, owner);
+		});
+		let startSeq = 0;
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockImplementation(async () => createAcceptance(String(++startSeq)));
+
+		try {
+			await subagents(pi);
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+
+			// Historical reconciliation during session_start must keep triggerTurn: false
+			expect(pi.sentMessages.length).toBe(1);
+			expect(pi.sentMessages[0]).toEqual([
+				expect.objectContaining({ customType: "subagents-feedback" }),
+				{ triggerTurn: false, deliverAs: "steer" },
+			]);
+
+			await getTool(pi, "subagent_start").execute(
+				"start-live",
+				{ agentId: "Worker", taskName: "Live wakeup", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+
+			if (capturedCoordinator === undefined) {
+				throw new Error("expected coordinator");
+			}
+			await capturedCoordinator.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-1",
+				status: "success",
+				text: "live output",
+			});
+
+			await pi.emit("before_agent_start", {}, ctx);
+			expect(pi.sentMessages.length).toBe(2);
+			expect(pi.sentMessages[1]).toEqual([
+				expect.objectContaining({ customType: "subagents-feedback" }),
+				{ triggerTurn: true, deliverAs: "nextTurn" },
+			]);
+		} finally {
+			registerOwnerSpy.mockRestore();
+			startSpy.mockRestore();
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+
+	test("buffers live callbacks during compaction, flushes in FIFO order, and suppresses on shutdown or stale runtime", async () => {
+		writeWorkerAgent();
+		const pi = createPiFake();
+		const ctx = createContext(suiteDir, [], {
+			mode: "tui",
+			authenticated: true,
+			model: TEST_MODEL,
+		});
+
+		const coordinators: SubagentCoordinator[] = [];
+		const originalRegisterOwner = SubagentCoordinator.prototype.registerOwner;
+		const registerOwnerSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"registerOwner",
+		).mockImplementation(function (
+			this: SubagentCoordinator,
+			owner: OwnerIdentity,
+		) {
+			coordinators.push(this);
+			return originalRegisterOwner.call(this, owner);
+		});
+		let startSeq = 0;
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockImplementation(async () => createAcceptance(String(++startSeq)));
+
+		try {
+			await subagents(pi);
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+
+			await getTool(pi, "subagent_start").execute(
+				"s1",
+				{ agentId: "Worker", taskName: "Task 1", prompt: "go 1" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			await getTool(pi, "subagent_start").execute(
+				"s2",
+				{ agentId: "Worker", taskName: "Task 2", prompt: "go 2" },
+				undefined,
+				undefined,
+				ctx,
+			);
+
+			await pi.emit("session_before_compact", {}, ctx);
+			const coord1 = coordinators[0];
+			if (coord1 === undefined) {
+				throw new Error("expected coordinator 1");
+			}
+			await coord1.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-1",
+				status: "success",
+				text: "first",
+			});
+			await coord1.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-2",
+				status: "success",
+				text: "second",
+			});
+
+			expect(pi.sentMessages.length).toBe(0);
+
+			await pi.emit("session_compact_failed", { aborted: true }, ctx);
+			expect(pi.sentMessages.length).toBe(2);
+			for (const sent of pi.sentMessages) {
+				expect((sent as [unknown, unknown])[1]).toMatchObject({
+					triggerTurn: false,
+				});
+			}
+			expect(
+				(pi.sentMessages[0] as [{ content: string }, unknown])[0].content,
+			).toContain("first");
+			expect(
+				(pi.sentMessages[1] as [{ content: string }, unknown])[0].content,
+			).toContain("second");
+
+			// Start another session, buffer during compact, then replace runtime on session_start -> buffered callback must be suppressed
+			await getTool(pi, "subagent_start").execute(
+				"s3",
+				{ agentId: "Worker", taskName: "Task 3", prompt: "go 3" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			await pi.emit("session_before_compact", {}, ctx);
+			await coord1.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-3",
+				status: "success",
+				text: "stale",
+			});
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+			await pi.emit("session_compact", {}, ctx);
+			expect(pi.sentMessages.length).toBe(2);
+
+			// Late completion on old coord1 after session_start replacement is suppressed
+			await coord1.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-3",
+				status: "success",
+				text: "late-stale",
+			});
+			expect(pi.sentMessages.length).toBe(2);
+
+			// Shutdown also suppresses buffered callbacks
+			const coord2 = coordinators[1];
+			if (coord2 === undefined) {
+				throw new Error("expected coordinator 2");
+			}
+			await getTool(pi, "subagent_start").execute(
+				"s4",
+				{ agentId: "Worker", taskName: "Task 4", prompt: "go 4" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			await pi.emit("session_before_compact", {}, ctx);
+			await coord2.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-4",
+				status: "success",
+				text: "during-shutdown",
+			});
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			await pi.emit("session_compact", {}, ctx);
+			expect(pi.sentMessages.length).toBe(2);
+		} finally {
+			registerOwnerSpy.mockRestore();
+			startSpy.mockRestore();
+		}
+	});
+
+	test("publishes active count on RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL and unsubscribes on shutdown", async () => {
+		writeWorkerAgent();
+		const pi = createPiFake();
+		const ctx = createContext(suiteDir, [], {
+			mode: "tui",
+			authenticated: true,
+			model: TEST_MODEL,
+		});
+
+		let capturedCoordinator: SubagentCoordinator | undefined;
+		const originalRegisterOwner = SubagentCoordinator.prototype.registerOwner;
+		const registerOwnerSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"registerOwner",
+		).mockImplementation(function (
+			this: SubagentCoordinator,
+			owner: OwnerIdentity,
+		) {
+			capturedCoordinator = this;
+			return originalRegisterOwner.call(this, owner);
+		});
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockImplementation(async () => createAcceptance("active-count"));
+
+		try {
+			await subagents(pi);
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+
+			const queryCount = (): number => {
+				const slot = { count: 0 };
+				pi.events.emit(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, slot);
+				return slot.count;
+			};
+
+			expect(queryCount()).toBe(0);
+
+			await getTool(pi, "subagent_start").execute(
+				"s1",
+				{ agentId: "Worker", taskName: "Active task", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(queryCount()).toBe(1);
+
+			// Detached wait leaves session active (1) and drops wait count
+			const waitResult = await getTool(pi, "subagent_wait").execute(
+				"w1",
+				{ sessionIds: [1], timeout: 60, background: true },
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(readOutcome(waitResult)).toBe("backgrounded");
+			expect(queryCount()).toBe(1);
+
+			await capturedCoordinator?.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-active-count",
+				status: "success",
+				text: "finished",
+			});
+			expect(queryCount()).toBe(0);
+
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			// After shutdown, listener must be unsubscribed (preset non-zero count stays untouched)
+			const afterShutdownSlot = { count: 42 };
+			pi.events.emit(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, afterShutdownSlot);
+			expect(afterShutdownSlot.count).toBe(42);
+		} finally {
+			registerOwnerSpy.mockRestore();
+			startSpy.mockRestore();
+		}
+	});
+
+	test("supports background: true and wait_seconds on subagent_query and delivers background-task-result", async () => {
+		const child = createPersistedSession(join(suiteDir, "bg-query-child"), {
+			id: "bg-query-child-pi",
+			text: "child context",
+		});
+		const childFile = child.getSessionFile();
+		if (childFile === undefined) {
+			throw new Error("missing child file");
+		}
+		const parent = createPersistedSession(join(suiteDir, "bg-query-parent"), {
+			id: "owner-pi",
+			text: "owner context",
+		});
+		parent.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+			kind: "session-accepted",
+			session: {
+				key: { ownerPiSessionId: "owner-pi", ownerLocalSessionId: 1 },
+				childPiSessionId: child.getSessionId(),
+				childSessionDir: join(suiteDir, "bg-query-child"),
+				childSessionFile: childFile,
+				agentId: "Worker",
+				taskName: "Query target",
+				creationOrder: 1,
+				invocationId: "inv-q",
+				runtimeLeaseId: "lease-q",
+				invocationMetadata: TEST_INVOCATION_METADATA,
+				state: "terminal-success",
+			},
+		});
+
+		const pi = createPiFake();
+		getOrCreateBackgroundTaskCoordinator(pi);
+		const ctx = {
+			...createContext(suiteDir, [], {
+				mode: "tui",
+				authenticated: true,
+				model: TEST_MODEL,
+			}),
+			sessionManager: parent,
+		} as ExtensionContext;
+
+		let resolveQuery: ((msg: AssistantMessage) => void) | undefined;
+		const response: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "background query answer" }],
+			api: TEST_MODEL.api,
+			provider: TEST_MODEL.provider,
+			model: TEST_MODEL.id,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+
+		await subagents(pi, {
+			completeSimple: async (_model, _context, options) =>
+				new Promise<AssistantMessage>((resolve, reject) => {
+					resolveQuery = resolve;
+					options?.signal?.addEventListener(
+						"abort",
+						() => {
+							reject(options.signal?.reason ?? new Error("aborted"));
+						},
+						{ once: true },
+					);
+				}),
+		});
+		await pi.emit("session_start", { type: "session_start" }, ctx);
+
+		try {
+			const immediateResult = await getTool(pi, "subagent_query").execute(
+				"q-bg",
+				{ sessionId: 1, question: "What changed?", background: true },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const immediateTaskId = (immediateResult.details as { taskId: string })
+				.taskId;
+			expect(immediateTaskId).toStartWith("bg-");
+			expect(immediateResult.details).toMatchObject({
+				backgrounded: true,
+				reason: "explicit",
+			});
+			expect(immediateResult.content).toEqual([
+				{
+					type: "text",
+					text: JSON.stringify({ taskId: immediateTaskId }),
+				},
+			]);
+
+			for (
+				let attempt = 0;
+				attempt < 20 && resolveQuery === undefined;
+				attempt += 1
+			) {
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			}
+			expect(resolveQuery).toBeDefined();
+			resolveQuery?.(response);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+
+			const bgCallbacks = pi.sentMessages.filter(
+				(entry) =>
+					Array.isArray(entry) &&
+					(entry[0] as { customType?: string }).customType ===
+						BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+			);
+			expect(bgCallbacks).toHaveLength(1);
+			expect(bgCallbacks[0]).toEqual([
+				expect.objectContaining({
+					customType: BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+					details: expect.objectContaining({
+						toolName: "subagent_query",
+						status: "completed",
+					}),
+				}),
+				{ triggerTurn: true, deliverAs: "steer" },
+			]);
+
+			// Async unknown_session failure when backgrounded delivers failed callback
+			const errorBgResult = await getTool(pi, "subagent_query").execute(
+				"q-bg-err",
+				{ sessionId: 999, question: "Missing?", wait_seconds: 0 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const errorTaskId = (errorBgResult.details as { taskId: string }).taskId;
+			expect(errorTaskId).toStartWith("bg-");
+			expect(errorBgResult.details).toMatchObject({
+				backgrounded: true,
+				reason: "explicit",
+			});
+			expect(errorBgResult.content).toEqual([
+				{
+					type: "text",
+					text: JSON.stringify({ taskId: errorTaskId }),
+				},
+			]);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			const allBgCallbacks = pi.sentMessages.filter(
+				(entry) =>
+					Array.isArray(entry) &&
+					(entry[0] as { customType?: string }).customType ===
+						BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+			);
+			expect(allBgCallbacks).toHaveLength(2);
+			expect(allBgCallbacks[1]).toEqual([
+				expect.objectContaining({
+					details: expect.objectContaining({
+						toolName: "subagent_query",
+						status: "failed",
+					}),
+				}),
+				{ triggerTurn: true, deliverAs: "steer" },
+			]);
+
+			// wait_seconds timeout transition moves slow query to background and delivers callback
+			resolveQuery = undefined;
+			const getResolver = () => resolveQuery;
+			const timedResult = await getTool(pi, "subagent_query").execute(
+				"q-timed",
+				{ sessionId: 1, question: "Slow?", wait_seconds: 0.02 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(timedResult.details).toMatchObject({
+				backgrounded: true,
+				reason: "timeout",
+			});
+			for (
+				let attempt = 0;
+				attempt < 20 && getResolver() === undefined;
+				attempt += 1
+			) {
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			}
+			getResolver()?.(response);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(
+				pi.sentMessages.filter(
+					(entry) =>
+						Array.isArray(entry) &&
+						(entry[0] as { customType?: string }).customType ===
+							BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+				),
+			).toHaveLength(3);
+
+			// Caller AbortSignal cancellation preserves exact reason
+			const abortController = new AbortController();
+			const abortReason = new Error("caller aborted query");
+			const abortedQuery = getTool(pi, "subagent_query")
+				.execute(
+					"q-abort",
+					{ sessionId: 1, question: "Abort me?" },
+					abortController.signal,
+					undefined,
+					ctx,
+				)
+				.catch((error: unknown) => error);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			abortController.abort(abortReason);
+			expect(await abortedQuery).toBe(abortReason);
+		} finally {
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+
+	test("subagent_wait preserves explicit timeout against global waitTimeoutSeconds, detaches on wait_seconds and Ctrl+B without stopping children", async () => {
+		writeWorkerAgent();
+		const pi = createPiFake();
+		const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi, {
+			config: {
+				...DEFAULT_BACKGROUND_TASKS_CONFIG,
+				waitTimeoutSeconds: 0.02,
+			},
+		});
+		let terminalHandler:
+			| ((data: string) => { consume?: boolean } | undefined)
+			| undefined;
+		let unsubscribedCount = 0;
+		const ctx = createContext(suiteDir, [], {
+			mode: "tui",
+			authenticated: true,
+			model: TEST_MODEL,
+			onTerminalInput: (handler) => {
+				terminalHandler = handler;
+				return () => {
+					unsubscribedCount += 1;
+				};
+			},
+		});
+
+		let capturedCoordinator: SubagentCoordinator | undefined;
+		const originalRegisterOwner = SubagentCoordinator.prototype.registerOwner;
+		const registerOwnerSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"registerOwner",
+		).mockImplementation(function (
+			this: SubagentCoordinator,
+			owner: OwnerIdentity,
+		) {
+			capturedCoordinator = this;
+			return originalRegisterOwner.call(this, owner);
+		});
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockImplementation(async () => createAcceptance("wait-detach"));
+
+		try {
+			await subagents(pi);
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+
+			await getTool(pi, "subagent_start").execute(
+				"s1",
+				{ agentId: "Worker", taskName: "Wait detach", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+
+			// 1. Explicit timeout: 120 must NOT be cut short by global waitTimeoutSeconds (0.02s)
+			const longWaitPromise = getTool(pi, "subagent_wait").execute(
+				"w-explicit-timeout",
+				{ sessionIds: [1], timeout: 120 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			expect(bgCoordinator.getActiveForegroundCount()).toBe(1);
+			expect(bgCoordinator.getActiveBackgroundCount()).toBe(0);
+
+			// 2. Ctrl+B while waiting detaches cleanly, consumes input, completes foreground without background-task-result
+			if (terminalHandler === undefined) {
+				throw new Error("expected onTerminalInput handler");
+			}
+			// Key release must be ignored
+			expect(terminalHandler("\x1b[98;5:3u")).toBeUndefined();
+			// Inside ui_prompt_start, Ctrl+B must be ignored
+			await pi.emit("ui_prompt_start", {}, ctx);
+			expect(terminalHandler("\x02")).toBeUndefined();
+			await pi.emit("ui_prompt_end", {}, ctx);
+
+			// Real Ctrl+B (\x02) triggers bgCoordinator.backgroundActiveForegroundTasks() and consumes via run-subagent
+			bgCoordinator.backgroundActiveForegroundTasks();
+			expect(terminalHandler("\x02")).toEqual({ consume: true });
+
+			const ctrlBResult = await longWaitPromise;
+			expect(readOutcome(ctrlBResult)).toBe("backgrounded");
+			expect(ctrlBResult.details).toMatchObject({
+				outcome: "backgrounded",
+				reason: "manual",
+			});
+			expect(bgCoordinator.getActiveForegroundCount()).toBe(0);
+			expect(bgCoordinator.getActiveBackgroundCount()).toBe(0);
+
+			// 3. Explicit wait_seconds detaches after timeout without stopping child
+			const timedDetachResult = await getTool(pi, "subagent_wait").execute(
+				"w-timed",
+				{ sessionIds: [1], timeout: 60, wait_seconds: 0.03 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(readOutcome(timedDetachResult)).toBe("backgrounded");
+			expect(timedDetachResult.details).toMatchObject({
+				outcome: "backgrounded",
+				reason: "timeout",
+			});
+
+			// 4. Child completion still succeeds and emits subagents-feedback with triggerTurn: true (and 0 background-task-result)
+			await capturedCoordinator?.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-wait-detach",
+				status: "success",
+				text: "survived detach",
+			});
+
+			expect(
+				pi.sentMessages.filter(
+					(entry) =>
+						Array.isArray(entry) &&
+						(entry[0] as { customType?: string }).customType ===
+							BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+				),
+			).toHaveLength(0);
+			expect(pi.sentMessages).toHaveLength(1);
+			expect(pi.sentMessages[0]).toEqual([
+				expect.objectContaining({ customType: "subagents-feedback" }),
+				{ triggerTurn: true, deliverAs: "steer" },
+			]);
+
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			expect(unsubscribedCount).toBe(1);
+		} finally {
+			registerOwnerSpy.mockRestore();
+			startSpy.mockRestore();
+		}
+	});
+
+	test("worker process suppresses live wakeup, active count channel, and backgrounding", async () => {
+		const previousChild = process.env[CHILD_AGENT_PROCESS_ENV];
+		process.env[CHILD_AGENT_PROCESS_ENV] = CHILD_AGENT_PROCESS_ENV_VALUE;
+		writeWorkerAgent();
+		const child = createPersistedSession(join(suiteDir, "child-sync-child"), {
+			id: "child-sync-child-pi",
+			text: "child context",
+		});
+		const childFile = child.getSessionFile();
+		if (childFile === undefined) {
+			throw new Error("missing child file");
+		}
+		const parent = createPersistedSession(join(suiteDir, "child-sync-parent"), {
+			id: "child-owner-pi",
+			text: "owner context",
+		});
+		parent.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+			kind: "session-accepted",
+			session: {
+				key: { ownerPiSessionId: "child-owner-pi", ownerLocalSessionId: 1 },
+				childPiSessionId: child.getSessionId(),
+				childSessionDir: join(suiteDir, "child-sync-child"),
+				childSessionFile: childFile,
+				agentId: "Worker",
+				taskName: "Saved child task",
+				creationOrder: 1,
+				invocationId: "inv-child-saved",
+				runtimeLeaseId: "lease-child-saved",
+				invocationMetadata: TEST_INVOCATION_METADATA,
+				state: "terminal-success",
+			},
+		});
+		const pi = createPiFake();
+		const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi, {
+			config: {
+				...DEFAULT_BACKGROUND_TASKS_CONFIG,
+				waitTimeoutSeconds: 0.01,
+			},
+		});
+		const ctx = {
+			...createContext(suiteDir, [], {
+				mode: "tui",
+				authenticated: true,
+				model: TEST_MODEL,
+			}),
+			sessionManager: parent,
+		} as ExtensionContext;
+		const response: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "child synchronous answer" }],
+			api: TEST_MODEL.api,
+			provider: TEST_MODEL.provider,
+			model: TEST_MODEL.id,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		let capturedCoordinator: SubagentCoordinator | undefined;
+		const originalRegisterOwner = SubagentCoordinator.prototype.registerOwner;
+		const registerOwnerSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"registerOwner",
+		).mockImplementation(function (
+			this: SubagentCoordinator,
+			owner: OwnerIdentity,
+		) {
+			capturedCoordinator = this;
+			return originalRegisterOwner.call(this, owner);
+		});
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockImplementation(async () => createAcceptance("child-wait-sync"));
+
+		try {
+			await subagents(pi, {
+				completeSimple: async () => response,
+			});
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+			const slot = { count: 7 };
+			pi.events.emit(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, slot);
+			expect(slot.count).toBe(7);
+
+			// Child env must bypass backgrounding for subagent_query even when background: true / wait_seconds: 0
+			const queryRes = await getTool(pi, "subagent_query").execute(
+				"q-child-sync",
+				{
+					sessionId: 1,
+					question: "Sync?",
+					background: true,
+					wait_seconds: 0,
+				},
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(queryRes.content[0]).toEqual({
+				type: "text",
+				text: "child synchronous answer",
+			});
+			expect(
+				(queryRes.details as { backgrounded?: boolean } | undefined)
+					?.backgrounded,
+			).toBeUndefined();
+
+			// Child env must bypass backgrounding for subagent_wait even when background: true / wait_seconds: 0
+			await getTool(pi, "subagent_start").execute(
+				"s-child-sync",
+				{ agentId: "Worker", taskName: "Active child", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const waitPromise = getTool(pi, "subagent_wait").execute(
+				"w-child-sync",
+				{
+					sessionIds: [2],
+					timeout: 5,
+					background: true,
+					wait_seconds: 0,
+				},
+				undefined,
+				undefined,
+				ctx,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			await capturedCoordinator?.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-child-wait-sync",
+				status: "success",
+				text: "sync child done",
+			});
+			const waitRes = await waitPromise;
+			expect(readOutcome(waitRes)).toBe("feedback");
+			expect(bgCoordinator.getActiveBackgroundCount()).toBe(0);
+			expect(
+				pi.sentMessages.filter(
+					(entry) =>
+						Array.isArray(entry) &&
+						(entry[0] as { customType?: string }).customType ===
+							BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+				),
+			).toHaveLength(0);
+		} finally {
+			registerOwnerSpy.mockRestore();
+			startSpy.mockRestore();
+			if (previousChild === undefined) {
+				delete process.env[CHILD_AGENT_PROCESS_ENV];
+			} else {
+				process.env[CHILD_AGENT_PROCESS_ENV] = previousChild;
+			}
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+
+	test("standalone subagent_wait supports Ctrl+B without BackgroundTaskCoordinator, validates unknown_session with background: true, honors per-tool waitTimeoutSeconds, and preserves Escape abort shutdown", async () => {
+		writeWorkerAgent();
+		const pi = createPiFake();
+		let terminalHandler:
+			| ((data: string) => { consume?: boolean } | undefined)
+			| undefined;
+		const ctx = createContext(suiteDir, [], {
+			mode: "tui",
+			authenticated: true,
+			model: TEST_MODEL,
+			onTerminalInput: (handler) => {
+				terminalHandler = handler;
+				return () => undefined;
+			},
+		});
+		let capturedCoordinator: SubagentCoordinator | undefined;
+		const originalRegisterOwner = SubagentCoordinator.prototype.registerOwner;
+		const registerOwnerSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"registerOwner",
+		).mockImplementation(function (
+			this: SubagentCoordinator,
+			owner: OwnerIdentity,
+		) {
+			capturedCoordinator = this;
+			return originalRegisterOwner.call(this, owner);
+		});
+		let startSeq = 0;
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockImplementation(async () => createAcceptance(String(++startSeq)));
+		const terminateSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"terminateLease",
+		).mockResolvedValue(undefined);
+
+		try {
+			await subagents(pi);
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+
+			// unknown_session must still fail even when background: true
+			const unknownCode = await getTool(pi, "subagent_wait")
+				.execute(
+					"w-unknown",
+					{ sessionIds: [999], timeout: 30, background: true },
+					undefined,
+					undefined,
+					ctx,
+				)
+				.then(() => "ok")
+				.catch((error: unknown) => readCode(readFailureDetails(error)));
+			expect(unknownCode).toBe("unknown_session");
+
+			await getTool(pi, "subagent_start").execute(
+				"s-standalone",
+				{ agentId: "Worker", taskName: "Standalone Ctrl+B", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const waitPromise = getTool(pi, "subagent_wait").execute(
+				"w-standalone",
+				{ sessionIds: [1], timeout: 60 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(terminalHandler?.("\x02")).toEqual({ consume: true });
+			const standaloneRes = await waitPromise;
+			expect(readOutcome(standaloneRes)).toBe("backgrounded");
+
+			// Per-tool tools.subagent_wait.waitTimeoutSeconds triggers timed detach
+			getOrCreateBackgroundTaskCoordinator(pi, {
+				config: {
+					...DEFAULT_BACKGROUND_TASKS_CONFIG,
+					tools: { subagent_wait: { waitTimeoutSeconds: 0.02 } },
+				},
+			});
+			const perToolRes = await getTool(pi, "subagent_wait").execute(
+				"w-per-tool",
+				{ sessionIds: [1], timeout: 60 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(perToolRes.details).toMatchObject({
+				outcome: "backgrounded",
+				reason: "timeout",
+			});
+
+			// Escape/aborted agent_end still stops active subagents via recoverRootShutdown
+			await pi.emit(
+				"agent_end",
+				{
+					type: "agent_end",
+					messages: [{ role: "assistant", stopReason: "aborted" }],
+				},
+				ctx,
+			);
+			expect(capturedCoordinator?.getActiveCount()).toBe(0);
+			expect(terminateSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			registerOwnerSpy.mockRestore();
+			startSpy.mockRestore();
+			terminateSpy.mockRestore();
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+
+	test("prevents leaked RootRuntime, active-count listeners, and terminal listeners across in-flight session_shutdown and overlapping session_start calls", async () => {
+		writeWorkerAgent();
+		const pi = createPiFake();
+		let activeCountListeners = 0;
+		const originalEventsOn = pi.events.on.bind(pi.events);
+		pi.events.on = ((
+			channel: string,
+			handler: (data: unknown) => void,
+		): (() => void) => {
+			const unsub = originalEventsOn(channel, handler);
+			if (channel !== RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL) {
+				return unsub;
+			}
+			activeCountListeners += 1;
+			let released = false;
+			return () => {
+				if (!released) {
+					released = true;
+					activeCountListeners -= 1;
+				}
+				unsub();
+			};
+		}) as typeof pi.events.on;
+
+		const terminalHandlers = new Set<
+			(data: string) => { consume?: boolean } | undefined
+		>();
+		const ctx = createContext(suiteDir, [], {
+			mode: "tui",
+			authenticated: true,
+			model: TEST_MODEL,
+			onTerminalInput: (handler) => {
+				terminalHandlers.add(handler);
+				return () => {
+					terminalHandlers.delete(handler);
+				};
+			},
+		});
+
+		const gates: Array<() => void> = [];
+		const originalReconstruct = SessionStore.prototype.reconstructActive;
+		const reconstructSpy = spyOn(
+			SessionStore.prototype,
+			"reconstructActive",
+		).mockImplementation(async function (this: SessionStore, writer) {
+			await new Promise<void>((resolve) => {
+				gates.push(resolve);
+			});
+			return originalReconstruct.call(this, writer);
+		});
+
+		try {
+			await subagents(pi);
+
+			// Scenario A: session_shutdown while session_start is in-flight
+			const startA = pi.emit("session_start", { type: "session_start" }, ctx);
+			for (let i = 0; i < 20 && gates.length < 1; i += 1) {
+				await new Promise((resolve) => setTimeout(resolve, 2));
+			}
+			expect(gates.length).toBe(1);
+			const shutdownA = pi.emit(
+				"session_shutdown",
+				{ type: "session_shutdown" },
+				ctx,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			gates[0]?.();
+			await Promise.all([startA, shutdownA]);
+			expect(activeCountListeners).toBe(0);
+			expect(terminalHandlers.size).toBe(0);
+			const slotA = { count: 99 };
+			pi.events.emit(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, slotA);
+			expect(slotA.count).toBe(99);
+
+			// Scenario B: overlapping session_start #1 -> session_start #2 (#2 finishes before #1) -> session_shutdown
+			const start1 = pi.emit("session_start", { type: "session_start" }, ctx);
+			for (let i = 0; i < 20 && gates.length < 2; i += 1) {
+				await new Promise((resolve) => setTimeout(resolve, 2));
+			}
+			expect(gates.length).toBe(2);
+			const start2 = pi.emit("session_start", { type: "session_start" }, ctx);
+			for (let i = 0; i < 20 && gates.length < 3; i += 1) {
+				await new Promise((resolve) => setTimeout(resolve, 2));
+			}
+			expect(gates.length).toBe(3);
+			// Resolve #2 first so it becomes active, then resolve stale #1 after it
+			gates[2]?.();
+			await start2;
+			gates[1]?.();
+			await start1;
+
+			expect(activeCountListeners).toBe(1);
+			expect(terminalHandlers.size).toBe(1);
+			const slotB = { count: 99 };
+			pi.events.emit(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, slotB);
+			expect(slotB.count).toBe(0);
+
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			expect(activeCountListeners).toBe(0);
+			expect(terminalHandlers.size).toBe(0);
+			const slotAfter = { count: 99 };
+			pi.events.emit(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, slotAfter);
+			expect(slotAfter.count).toBe(99);
+		} finally {
+			for (const release of gates) {
+				release();
+			}
+			reconstructSpy.mockRestore();
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+
+	test("coordinates single Ctrl+B across both subagent-first and bg-first listener orders with concurrent subagent_query and subagent_wait without leaking consume", async () => {
+		writeWorkerAgent();
+		let scenarioSeq = 0;
+
+		const runScenario = async (options: {
+			readonly listenerOrder: "subagent-first" | "bg-first";
+			readonly taskOrder: "query-first" | "wait-first" | "wait-only";
+		}): Promise<void> => {
+			const scenarioId = ++scenarioSeq;
+			const child = createPersistedSession(
+				join(suiteDir, `ctrlb-child-${scenarioId}`),
+				{
+					id: `ctrlb-child-pi-${scenarioId}`,
+					text: "child context",
+				},
+			);
+			const childFile = child.getSessionFile();
+			if (childFile === undefined) {
+				throw new Error("missing child file");
+			}
+			const parent = createPersistedSession(
+				join(suiteDir, `ctrlb-parent-${scenarioId}`),
+				{
+					id: `ctrlb-owner-pi-${scenarioId}`,
+					text: "owner context",
+				},
+			);
+			parent.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+				kind: "session-accepted",
+				session: {
+					key: {
+						ownerPiSessionId: `ctrlb-owner-pi-${scenarioId}`,
+						ownerLocalSessionId: 1,
+					},
+					childPiSessionId: child.getSessionId(),
+					childSessionDir: join(suiteDir, `ctrlb-child-${scenarioId}`),
+					childSessionFile: childFile,
+					agentId: "Worker",
+					taskName: "Concurrent child",
+					creationOrder: 1,
+					invocationId: `inv-ctrlb-saved-${scenarioId}`,
+					runtimeLeaseId: `lease-ctrlb-saved-${scenarioId}`,
+					invocationMetadata: TEST_INVOCATION_METADATA,
+					state: "terminal-success",
+				},
+			});
+			const pi = createPiFake();
+			const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi);
+			const listeners: Array<
+				(data: string) => { consume?: boolean } | undefined
+			> = [];
+			const registerBgListener = (): void => {
+				listeners.push((data) => {
+					if (
+						data !== "\x02" ||
+						!bgCoordinator.hasForegroundBackgroundableTasks()
+					) {
+						return undefined;
+					}
+					const moved = bgCoordinator.backgroundActiveForegroundTasks();
+					return moved > 0 ? { consume: true } : undefined;
+				});
+			};
+			const dispatchInput = (data: string): boolean => {
+				for (const listener of listeners) {
+					if (listener(data)?.consume) {
+						return true;
+					}
+				}
+				return false;
+			};
+
+			const ctx = {
+				...createContext(suiteDir, [], {
+					mode: "tui",
+					authenticated: true,
+					model: TEST_MODEL,
+					onTerminalInput: (handler) => {
+						listeners.push(handler);
+						return () => {
+							const idx = listeners.indexOf(handler);
+							if (idx >= 0) {
+								listeners.splice(idx, 1);
+							}
+						};
+					},
+				}),
+				sessionManager: parent,
+			} as ExtensionContext;
+
+			let resolveQuery: ((msg: AssistantMessage) => void) | undefined;
+			const response: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "ok" }],
+				api: TEST_MODEL.api,
+				provider: TEST_MODEL.provider,
+				model: TEST_MODEL.id,
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 1,
+			};
+
+			let startSeq = 0;
+			const startSpy = spyOn(
+				InvocationSupervisor.prototype,
+				"start",
+			).mockImplementation(async () => createAcceptance(`ctrlb-${++startSeq}`));
+
+			try {
+				if (options.listenerOrder === "bg-first") {
+					registerBgListener();
+				}
+				await subagents(pi, {
+					completeSimple: async () =>
+						new Promise<AssistantMessage>((resolve) => {
+							resolveQuery = resolve;
+						}),
+				});
+				await pi.emit("session_start", { type: "session_start" }, ctx);
+				if (options.listenerOrder === "subagent-first") {
+					registerBgListener();
+				}
+
+				await getTool(pi, "subagent_start").execute(
+					"s-ctrlb",
+					{ agentId: "Worker", taskName: "Concurrent", prompt: "go" },
+					undefined,
+					undefined,
+					ctx,
+				);
+
+				let queryPromise: Promise<AgentToolResult<unknown>> | undefined;
+				let waitPromise: Promise<AgentToolResult<unknown>> | undefined;
+				if (options.taskOrder === "query-first") {
+					queryPromise = getTool(pi, "subagent_query").execute(
+						"q-conc",
+						{ sessionId: 1, question: "Slow?" },
+						undefined,
+						undefined,
+						ctx,
+					);
+					await new Promise((resolve) => setTimeout(resolve, 10));
+					waitPromise = getTool(pi, "subagent_wait").execute(
+						"w-conc",
+						{ sessionIds: [2], timeout: 60 },
+						undefined,
+						undefined,
+						ctx,
+					);
+				} else if (options.taskOrder === "wait-first") {
+					waitPromise = getTool(pi, "subagent_wait").execute(
+						"w-conc",
+						{ sessionIds: [2], timeout: 60 },
+						undefined,
+						undefined,
+						ctx,
+					);
+					await new Promise((resolve) => setTimeout(resolve, 10));
+					queryPromise = getTool(pi, "subagent_query").execute(
+						"q-conc",
+						{ sessionId: 1, question: "Slow?" },
+						undefined,
+						undefined,
+						ctx,
+					);
+				} else {
+					waitPromise = getTool(pi, "subagent_wait").execute(
+						"w-only",
+						{ sessionIds: [2], timeout: 60 },
+						undefined,
+						undefined,
+						ctx,
+					);
+				}
+				await new Promise((resolve) => setTimeout(resolve, 20));
+
+				const firstConsumed = dispatchInput("\x02");
+				const secondSyncConsumed = dispatchInput("\x02");
+				expect(firstConsumed).toBe(true);
+				expect(secondSyncConsumed).toBe(false);
+
+				const waitRes = await waitPromise;
+				expect(waitRes.details).toMatchObject({
+					outcome: "backgrounded",
+					reason: "manual",
+				});
+				if (queryPromise !== undefined) {
+					const queryRes = await queryPromise;
+					expect(queryRes.details).toMatchObject({
+						backgrounded: true,
+						reason: "manual",
+					});
+					expect(bgCoordinator.getActiveBackgroundCount()).toBe(1);
+					resolveQuery?.(response);
+					await new Promise((resolve) => setTimeout(resolve, 15));
+				}
+				expect(bgCoordinator.getActiveForegroundCount()).toBe(0);
+			} finally {
+				resolveQuery?.(response);
+				startSpy.mockRestore();
+				await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			}
+		};
+
+		await runScenario({
+			listenerOrder: "subagent-first",
+			taskOrder: "query-first",
+		});
+		await runScenario({
+			listenerOrder: "bg-first",
+			taskOrder: "query-first",
+		});
+		await runScenario({
+			listenerOrder: "bg-first",
+			taskOrder: "wait-first",
+		});
+		await runScenario({
+			listenerOrder: "bg-first",
+			taskOrder: "wait-only",
+		});
+	});
+
+	test("rejects tools awaiting resolveState during interrupted session_start (1C-A) and post-shutdown calls (1C-2) without resurrecting RootRuntime or leaking listeners", async () => {
+		writeWorkerAgent();
+		const pi = createPiFake();
+		let activeCountListeners = 0;
+		const originalEventsOn = pi.events.on.bind(pi.events);
+		pi.events.on = ((
+			channel: string,
+			handler: (data: unknown) => void,
+		): (() => void) => {
+			const unsub = originalEventsOn(channel, handler);
+			if (channel !== RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL) {
+				return unsub;
+			}
+			activeCountListeners += 1;
+			let released = false;
+			return () => {
+				if (!released) {
+					released = true;
+					activeCountListeners -= 1;
+				}
+				unsub();
+			};
+		}) as typeof pi.events.on;
+
+		const terminalHandlers = new Set<
+			(data: string) => { consume?: boolean } | undefined
+		>();
+		const ctx = createContext(suiteDir, [], {
+			mode: "tui",
+			authenticated: true,
+			model: TEST_MODEL,
+			onTerminalInput: (handler) => {
+				terminalHandlers.add(handler);
+				return () => {
+					terminalHandlers.delete(handler);
+				};
+			},
+		});
+
+		const gates: Array<() => void> = [];
+		const originalReconstruct = SessionStore.prototype.reconstructActive;
+		const reconstructSpy = spyOn(
+			SessionStore.prototype,
+			"reconstructActive",
+		).mockImplementation(async function (this: SessionStore, writer) {
+			if (gates.length === 0) {
+				await new Promise<void>((resolve) => {
+					gates.push(resolve);
+				});
+			}
+			return originalReconstruct.call(this, writer);
+		});
+		const startSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"start",
+		).mockImplementation(async () => {
+			throw new Error("SHOULD NOT START SUBAGENT AFTER SESSION_SHUTDOWN");
+		});
+
+		try {
+			await subagents(pi);
+
+			// Probe 1C-A: tools awaiting resolveState while session_start is suspended in createRootRuntime, interrupted by session_shutdown
+			const startPromise = pi.emit(
+				"session_start",
+				{ type: "session_start" },
+				ctx,
+			);
+			for (let i = 0; i < 20 && gates.length < 1; i += 1) {
+				await new Promise((resolve) => setTimeout(resolve, 2));
+			}
+			expect(gates.length).toBe(1);
+
+			const pendingStartTool = getTool(pi, "subagent_start").execute(
+				"1ca-start",
+				{ agentId: "Worker", taskName: "Post-shutdown start", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const pendingWaitTool = getTool(pi, "subagent_wait").execute(
+				"1ca-wait",
+				{ sessionIds: [1], timeout: 5 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const pendingQueryTool = getTool(pi, "subagent_query").execute(
+				"1ca-query",
+				{ sessionId: 1, question: "status?" },
+				undefined,
+				undefined,
+				ctx,
+			);
+
+			const shutdownPromise = pi.emit(
+				"session_shutdown",
+				{ type: "session_shutdown" },
+				ctx,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			gates[0]?.();
+
+			const [, , ...toolOutcomesA] = await Promise.all([
+				startPromise,
+				shutdownPromise,
+				Promise.allSettled([
+					pendingStartTool,
+					pendingWaitTool,
+					pendingQueryTool,
+				]),
+			]);
+			for (const outcome of toolOutcomesA.flat()) {
+				expect(outcome.status).toBe("rejected");
+			}
+			expect(startSpy).toHaveBeenCalledTimes(0);
+			expect(activeCountListeners).toBe(0);
+			expect(terminalHandlers.size).toBe(0);
+			const slotA = { count: 99 };
+			pi.events.emit(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, slotA);
+			expect(slotA.count).toBe(99);
+
+			// Probe 1C-2: tools invoked after a completed session_start -> session_shutdown cycle
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+			expect(activeCountListeners).toBe(1);
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			expect(activeCountListeners).toBe(0);
+			expect(terminalHandlers.size).toBe(0);
+
+			const toolOutcomes2 = await Promise.allSettled([
+				getTool(pi, "subagent_start").execute(
+					"1c2-start",
+					{ agentId: "Worker", taskName: "After shutdown", prompt: "go" },
+					undefined,
+					undefined,
+					ctx,
+				),
+				getTool(pi, "subagent_wait").execute(
+					"1c2-wait",
+					{ sessionIds: [1], timeout: 5 },
+					undefined,
+					undefined,
+					ctx,
+				),
+				getTool(pi, "subagent_query").execute(
+					"1c2-query",
+					{ sessionId: 1, question: "status?" },
+					undefined,
+					undefined,
+					ctx,
+				),
+			]);
+			for (const outcome of toolOutcomes2) {
+				expect(outcome.status).toBe("rejected");
+			}
+			expect(startSpy).toHaveBeenCalledTimes(0);
+			expect(activeCountListeners).toBe(0);
+			expect(terminalHandlers.size).toBe(0);
+			const slot2 = { count: 99 };
+			pi.events.emit(RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL, slot2);
+			expect(slot2.count).toBe(99);
+		} finally {
+			for (const release of gates) {
+				release();
+			}
+			startSpy.mockRestore();
+			reconstructSpy.mockRestore();
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+
+	test("pre-timer signal.abort() on subagent_wait cannot be overridden by wait_seconds detach or manualDetacher", async () => {
+		writeWorkerAgent();
+		const pi = createPiFake();
+		const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi);
+		let terminalHandler:
+			| ((data: string) => { consume?: boolean } | undefined)
+			| undefined;
+		const ctx = createContext(suiteDir, [], {
+			mode: "tui",
+			authenticated: true,
+			model: TEST_MODEL,
+			onTerminalInput: (handler) => {
+				terminalHandler = handler;
+				return () => {};
+			},
+		});
+
+		const abortController = new AbortController();
+		const abortReason = new DOMException("cancelled wait", "AbortError");
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockImplementation(async () => createAcceptance("abort-vs-detach"));
+		const originalCancelWait = SubagentCoordinator.prototype.cancelWait;
+		const cancelWaitSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"cancelWait",
+		).mockImplementation(async function (
+			this: SubagentCoordinator,
+			owner,
+			execution,
+			reason,
+		) {
+			// Delay only the abort-triggered cancelWait slightly so wait_seconds / manualDetacher race with it.
+			if (reason === abortReason) {
+				await new Promise((resolve) => setTimeout(resolve, 40));
+			}
+			return originalCancelWait.call(this, owner, execution, reason);
+		});
+
+		try {
+			await subagents(pi);
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+
+			await getTool(pi, "subagent_start").execute(
+				"s-abort-wait",
+				{ agentId: "Worker", taskName: "Abort race", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+
+			const waitPromise = getTool(pi, "subagent_wait")
+				.execute(
+					"w-abort-race",
+					{ sessionIds: [1], timeout: 60, wait_seconds: 0.015 },
+					abortController.signal,
+					undefined,
+					ctx,
+				)
+				.then(
+					(result) => ({ kind: "resolved" as const, result }),
+					(error: unknown) => ({ kind: "rejected" as const, error }),
+				);
+
+			// Wait until subagent_wait has entered runDetachableRootWait and armed the timer.
+			for (
+				let i = 0;
+				i < 50 && bgCoordinator.getActiveForegroundCount() === 0;
+				i += 1
+			) {
+				await new Promise((resolve) => setTimeout(resolve, 1));
+			}
+			expect(bgCoordinator.getActiveForegroundCount()).toBe(1);
+
+			// Abort before the 15ms wait_seconds timer fires while cancelWait is delayed.
+			abortController.abort(abortReason);
+
+			// Trigger manual Ctrl+B and wait past the 15ms timer while cancelWait is still pending.
+			bgCoordinator.backgroundActiveForegroundTasks();
+			terminalHandler?.("\x02");
+
+			const outcome = await waitPromise;
+			expect(outcome.kind).toBe("rejected");
+			if (outcome.kind === "rejected") {
+				expect(outcome.error).toBe(abortReason);
+			}
+			expect(cancelWaitSpy).toHaveBeenCalledTimes(1);
+			expect(bgCoordinator.getActiveForegroundCount()).toBe(0);
+			expect(bgCoordinator.getActiveBackgroundCount()).toBe(0);
+		} finally {
+			cancelWaitSpy.mockRestore();
+			startSpy.mockRestore();
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+
+	test("hides subagent_wait in interactive root sessions while preserving it in non-UI and child sessions", async () => {
+		const suiteRoot = mkdtempSync(join(tmpdir(), "subagent-hide-wait-"));
+		const previousSuiteDir = process.env["PI_AGENT_SUITE_DIR"];
+		const previousChildFlag = process.env["PI_AGENT_SUITE_CHILD_AGENT_PROCESS"];
+		process.env["PI_AGENT_SUITE_DIR"] = suiteRoot;
+		delete process.env["PI_AGENT_SUITE_CHILD_AGENT_PROCESS"];
+
+		const pi = createPiFake();
+		let activeTools = [
+			"subagent_start",
+			"subagent_steer",
+			"subagent_wait",
+			"subagent_query",
+		];
+		pi.getActiveTools = () => [...activeTools];
+		pi.setActiveTools = (names: string[]) => {
+			activeTools = [...names];
+		};
+
+		const tuiCtx = createContext(suiteRoot, [], { mode: "tui" });
+		const printCtx = createContext(suiteRoot, [], { mode: "print" });
+		try {
+			await subagents(pi as unknown as ExtensionAPI);
+			await pi.emit(
+				"session_start",
+				{ type: "session_start", reason: "startup" },
+				tuiCtx,
+			);
+			expect(activeTools).toEqual([
+				"subagent_start",
+				"subagent_steer",
+				"subagent_query",
+			]);
+
+			await pi.emit(
+				"session_start",
+				{ type: "session_start", reason: "reload" },
+				printCtx,
+			);
+			expect(activeTools).toEqual([
+				"subagent_start",
+				"subagent_steer",
+				"subagent_wait",
+				"subagent_query",
+			]);
+
+			process.env["PI_AGENT_SUITE_CHILD_AGENT_PROCESS"] = "1";
+			await pi.emit(
+				"session_start",
+				{ type: "session_start", reason: "reload" },
+				tuiCtx,
+			);
+			expect(activeTools).toEqual([
+				"subagent_start",
+				"subagent_steer",
+				"subagent_wait",
+				"subagent_query",
+			]);
+		} finally {
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, tuiCtx);
+			if (previousSuiteDir === undefined) {
+				delete process.env["PI_AGENT_SUITE_DIR"];
+			} else {
+				process.env["PI_AGENT_SUITE_DIR"] = previousSuiteDir;
+			}
+			if (previousChildFlag === undefined) {
+				delete process.env["PI_AGENT_SUITE_CHILD_AGENT_PROCESS"];
+			} else {
+				process.env["PI_AGENT_SUITE_CHILD_AGENT_PROCESS"] = previousChildFlag;
+			}
+			rmSync(suiteRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps subagent_wait synchronous and rejects explicit background or wait_seconds in non-interactive mode (hasUI: false)", async () => {
+		const suiteRoot = mkdtempSync(join(tmpdir(), "subagent-wait-non-ui-"));
+		mkdirSync(join(suiteRoot, "agent-selection", "agents"), {
+			recursive: true,
+		});
+		writeFileSync(
+			join(suiteRoot, "agent-selection", "agents", "Worker.md"),
+			"---\ntype: subagent\ndescription: Worker\n---\nInstructions",
+		);
+		const previousSuiteDir = process.env["PI_AGENT_SUITE_DIR"];
+		process.env["PI_AGENT_SUITE_DIR"] = suiteRoot;
+		const pi = createPiFake();
+		getOrCreateBackgroundTaskCoordinator(pi, {
+			config: {
+				...DEFAULT_BACKGROUND_TASKS_CONFIG,
+				tools: { subagent_wait: { waitTimeoutSeconds: 0.01 } },
+			},
+		});
+		const printCtx = createContext(suiteRoot, [], { mode: "print" });
+		let capturedCoordinator: SubagentCoordinator | undefined;
+		const originalRegisterOwner = SubagentCoordinator.prototype.registerOwner;
+		const registerOwnerSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"registerOwner",
+		).mockImplementation(function (
+			this: SubagentCoordinator,
+			owner: OwnerIdentity,
+		) {
+			capturedCoordinator = this;
+			return originalRegisterOwner.call(this, owner);
+		});
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockResolvedValue(createAcceptance("non-ui-1"));
+		try {
+			await subagents(pi as unknown as ExtensionAPI);
+			await pi.emit(
+				"session_start",
+				{ type: "session_start", reason: "startup" },
+				printCtx,
+			);
+			expect(getTool(pi, "subagent_start").description).toBe(
+				readPrompt("start-description-wait.md"),
+			);
+			expect(getTool(pi, "subagent_steer").description).toBe(
+				readPrompt("steer-description-wait.md"),
+			);
+			const printWaitProps = (
+				getTool(pi, "subagent_wait").parameters as unknown as {
+					readonly properties: Record<string, unknown>;
+				}
+			).properties;
+			const printQueryProps = (
+				getTool(pi, "subagent_query").parameters as unknown as {
+					readonly properties: Record<string, unknown>;
+				}
+			).properties;
+			expect(printWaitProps["background"]).toBeUndefined();
+			expect(printWaitProps["wait_seconds"]).toBeUndefined();
+			expect(printQueryProps["background"]).toBeUndefined();
+			expect(printQueryProps["wait_seconds"]).toBeUndefined();
+			await getTool(pi, "subagent_start").execute(
+				"s-print-1",
+				{ agentId: "Worker", taskName: "Non-UI wait", prompt: "go" },
+				undefined,
+				undefined,
+				printCtx,
+			);
+			await expect(
+				getTool(pi, "subagent_wait").execute(
+					"w-print-bg",
+					{ sessionIds: [1], timeout: 30, background: true },
+					undefined,
+					undefined,
+					printCtx,
+				),
+			).rejects.toThrow("non-interactive");
+			await expect(
+				getTool(pi, "subagent_wait").execute(
+					"w-print-wait",
+					{ sessionIds: [1], timeout: 30, wait_seconds: 5 },
+					undefined,
+					undefined,
+					printCtx,
+				),
+			).rejects.toThrow("non-interactive");
+
+			// Sync subagent_wait (without background/wait_seconds) stays synchronous past 10ms waitTimeoutSeconds.
+			const syncWaitPromise = getTool(pi, "subagent_wait").execute(
+				"w-print-sync",
+				{ sessionIds: [1], timeout: 30 },
+				undefined,
+				undefined,
+				printCtx,
+			);
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			await capturedCoordinator?.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-non-ui-1",
+				status: "success",
+				text: "sync-print-done",
+			});
+			const syncWaitRes = await syncWaitPromise;
+			expect(readOutcome(syncWaitRes)).toBe("feedback");
+		} finally {
+			startSpy.mockRestore();
+			registerOwnerSpy.mockRestore();
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, printCtx);
+			if (previousSuiteDir === undefined) {
+				delete process.env["PI_AGENT_SUITE_DIR"];
+			} else {
+				process.env["PI_AGENT_SUITE_DIR"] = previousSuiteDir;
+			}
+			rmSync(suiteRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("freezes subagent feedback across earlier async session_before_compact and session_shutdown handlers", async () => {
+		writeWorkerAgent();
+		const pi = createPiFake();
+		const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi);
+		const ctx = createContext(suiteDir, [], {
+			mode: "tui",
+			authenticated: true,
+			model: TEST_MODEL,
+		});
+		let capturedCoordinator: SubagentCoordinator | undefined;
+		const originalRegisterOwner = SubagentCoordinator.prototype.registerOwner;
+		const registerOwnerSpy = spyOn(
+			SubagentCoordinator.prototype,
+			"registerOwner",
+		).mockImplementation(function (
+			this: SubagentCoordinator,
+			owner: OwnerIdentity,
+		) {
+			capturedCoordinator = this;
+			return originalRegisterOwner.call(this, owner);
+		});
+		let seq = 0;
+		const startSpy = spyOn(
+			InvocationSupervisor.prototype,
+			"start",
+		).mockImplementation(async () => createAcceptance(`cross-ext-${++seq}`));
+
+		try {
+			// Register earlier async compaction & shutdown handlers before run-subagent loads.
+			let releaseCompact!: () => void;
+			const compactGate = new Promise<void>((resolve) => {
+				releaseCompact = resolve;
+			});
+			let releaseShutdown!: () => void;
+			const shutdownGate = new Promise<void>((resolve) => {
+				releaseShutdown = resolve;
+			});
+			pi.on("session_before_compact", async () => {
+				bgCoordinator.handleSessionBeforeCompact();
+				await compactGate;
+			});
+			pi.on("session_shutdown", async () => {
+				bgCoordinator.handleSessionShutdown();
+				await shutdownGate;
+			});
+
+			await subagents(pi);
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+			await getTool(pi, "subagent_start").execute(
+				"s-cross-1",
+				{ agentId: "Worker", taskName: "Cross compact", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			await getTool(pi, "subagent_start").execute(
+				"s-cross-2",
+				{ agentId: "Worker", taskName: "Cross shutdown", prompt: "go" },
+				undefined,
+				undefined,
+				ctx,
+			);
+
+			// 1. Compaction starts in earlier handler; while it awaits, child 1 completes -> MUST buffer, not send!
+			const compactPromise = pi.emit("session_before_compact", {}, ctx);
+			await capturedCoordinator?.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-cross-ext-1",
+				status: "success",
+				text: "during-async-compact",
+			});
+			expect(
+				pi.sentMessages.filter(
+					(entry) =>
+						Array.isArray(entry) &&
+						(entry[1] as { triggerTurn?: boolean }).triggerTurn,
+				),
+			).toHaveLength(0);
+			releaseCompact();
+			await compactPromise;
+			await pi.emit("session_compact", {}, ctx);
+			expect(
+				pi.sentMessages.filter(
+					(entry) =>
+						Array.isArray(entry) &&
+						(entry[1] as { triggerTurn?: boolean }).triggerTurn,
+				),
+			).toHaveLength(1);
+
+			// 2. Shutdown starts in earlier handler; while it awaits, child 2 completes -> MUST NOT dispatch wakeup!
+			const shutdownPromise = pi.emit(
+				"session_shutdown",
+				{ type: "session_shutdown" },
+				ctx,
+			);
+			await capturedCoordinator?.observeInvocation({
+				kind: "terminal",
+				invocationId: "inv-cross-ext-2",
+				status: "success",
+				text: "during-async-shutdown",
+			});
+			expect(
+				pi.sentMessages.filter(
+					(entry) =>
+						Array.isArray(entry) &&
+						(entry[1] as { triggerTurn?: boolean }).triggerTurn,
+				),
+			).toHaveLength(1);
+			releaseShutdown();
+			await shutdownPromise;
+		} finally {
+			startSpy.mockRestore();
+			registerOwnerSpy.mockRestore();
+		}
+	});
+
+	test("selects mode-specific descriptions and schemas for interactive root vs child process", async () => {
+		writeWorkerAgent();
+		const tuiPi = createPiFake();
+		const tuiCtx = createContext(suiteDir, [], { mode: "tui" });
+		getOrCreateBackgroundTaskCoordinator(tuiPi);
+		await subagents(tuiPi as unknown as ExtensionAPI);
+		await tuiPi.emit(
+			"session_start",
+			{ type: "session_start", reason: "startup" },
+			tuiCtx,
+		);
+		expect(getTool(tuiPi, "subagent_start").description).toBe(
+			readPrompt("start-description.md"),
+		);
+		expect(getTool(tuiPi, "subagent_steer").description).toBe(
+			readPrompt("steer-description.md"),
+		);
+		const tuiQueryProps = (
+			getTool(tuiPi, "subagent_query").parameters as unknown as {
+				readonly properties: Record<string, unknown>;
+			}
+		).properties;
+		expect(tuiQueryProps["background"]).toBeDefined();
+		expect(tuiQueryProps["wait_seconds"]).toBeDefined();
+		await tuiPi.emit("session_shutdown", { type: "session_shutdown" }, tuiCtx);
+
+		const prevChild = process.env[CHILD_AGENT_PROCESS_ENV];
+		process.env[CHILD_AGENT_PROCESS_ENV] = CHILD_AGENT_PROCESS_ENV_VALUE;
+		try {
+			const childPi = createPiFake();
+			await subagents(childPi as unknown as ExtensionAPI);
+			expect(getTool(childPi, "subagent_start").description).toBe(
+				readPrompt("start-description-wait.md"),
+			);
+			expect(getTool(childPi, "subagent_steer").description).toBe(
+				readPrompt("steer-description-wait.md"),
+			);
+			const childWaitProps = (
+				getTool(childPi, "subagent_wait").parameters as unknown as {
+					readonly properties: Record<string, unknown>;
+				}
+			).properties;
+			const childQueryProps = (
+				getTool(childPi, "subagent_query").parameters as unknown as {
+					readonly properties: Record<string, unknown>;
+				}
+			).properties;
+			expect(childWaitProps["background"]).toBeUndefined();
+			expect(childWaitProps["wait_seconds"]).toBeUndefined();
+			expect(childQueryProps["background"]).toBeUndefined();
+			expect(childQueryProps["wait_seconds"]).toBeUndefined();
+		} finally {
+			restoreEnvironment(CHILD_AGENT_PROCESS_ENV, prevChild);
+		}
+	});
+});

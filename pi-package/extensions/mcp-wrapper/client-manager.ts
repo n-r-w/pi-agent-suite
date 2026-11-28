@@ -1,3 +1,4 @@
+import { isAbortError } from "../../shared/retry.ts";
 import type { McpServerConfig, McpWrapperTimeouts } from "./config.ts";
 import { McpRequestNotSentError } from "./errors.ts";
 import type {
@@ -49,6 +50,7 @@ interface McpClientManagerOptions {
 interface McpConnection {
 	readonly client: McpClientLike;
 	readonly config: McpServerConfig;
+	activeCalls: number;
 }
 
 interface ServerFailure {
@@ -134,18 +136,31 @@ export class McpClientManager {
 		route: PiToolRoute,
 		config: McpServerConfig,
 		args: Record<string, unknown>,
+		callerSignal?: AbortSignal,
 	): Promise<unknown> {
+		if (isSignalAborted(callerSignal)) {
+			throw toAbortError(callerSignal?.reason);
+		}
 		try {
-			return await this.callToolOnce(route, config, args);
+			return await this.callToolOnce(route, config, args, callerSignal);
 		} catch (error) {
-			if (!(error instanceof McpRequestNotSentError)) {
+			if (
+				isSignalAborted(callerSignal) ||
+				!(error instanceof McpRequestNotSentError)
+			) {
 				throw error;
 			}
 		}
 
 		try {
-			return await this.callToolOnce(route, config, args);
+			return await this.callToolOnce(route, config, args, callerSignal);
 		} catch (error) {
+			if (isSignalAborted(callerSignal)) {
+				throw isAbortError(error) ? error : toAbortError(callerSignal?.reason);
+			}
+			if (isAbortError(error)) {
+				throw error;
+			}
 			throw new Error(
 				`MCP tool ${route.serverKey}/${route.mcpToolName} failed after one connection recovery attempt: ${formatError(error)}`,
 				{ cause: error },
@@ -157,16 +172,19 @@ export class McpClientManager {
 		route: PiToolRoute,
 		config: McpServerConfig,
 		args: Record<string, unknown>,
+		callerSignal?: AbortSignal,
 	): Promise<unknown> {
-		const connection = await this.getOrCreateConnection(
-			route.serverKey,
-			config,
+		const connection = await awaitWithAbort(
+			this.getOrCreateConnection(route.serverKey, config),
+			callerSignal,
 		);
+		connection.activeCalls += 1;
 		try {
-			return await withAbortTimeout(
-				this.timeouts.callSeconds,
-				`MCP tool ${route.serverKey}/${route.mcpToolName}`,
-				(signal) =>
+			return await withAbortTimeout({
+				seconds: this.timeouts.callSeconds,
+				operationName: `MCP tool ${route.serverKey}/${route.mcpToolName}`,
+				callerSignal,
+				operation: (signal) =>
 					connection.client.callTool(
 						{ name: route.mcpToolName, arguments: args },
 						{
@@ -177,13 +195,19 @@ export class McpClientManager {
 							),
 						},
 					),
-				async () => {
-					await this.closeConnection(route.serverKey, connection);
-				},
-			);
+			});
 		} catch (error) {
-			await this.closeConnection(route.serverKey, connection);
+			if (
+				!isSignalAborted(callerSignal) &&
+				!isAbortError(error) &&
+				(connection.activeCalls === 1 ||
+					error instanceof McpRequestNotSentError)
+			) {
+				await this.closeConnection(route.serverKey, connection);
+			}
 			throw error;
+		} finally {
+			connection.activeCalls -= 1;
 		}
 	}
 
@@ -251,19 +275,19 @@ export class McpClientManager {
 		const client = this.createClient(serverKey, config);
 		this.connectingClients.set(serverKey, client);
 		try {
-			await withAbortTimeout(
-				this.timeouts.startupSeconds,
-				`MCP server ${serverKey} startup`,
-				(signal) =>
+			await withAbortTimeout({
+				seconds: this.timeouts.startupSeconds,
+				operationName: `MCP server ${serverKey} startup`,
+				operation: (signal) =>
 					client.connect({
 						signal,
 						timeout: secondsToMilliseconds(this.timeouts.startupSeconds),
 					}),
-				async () => {
+				onTimeout: async () => {
 					await client.close();
 				},
-			);
-			return { client, config };
+			});
+			return { client, config, activeCalls: 0 };
 		} catch (error) {
 			await client.close().catch(() => {});
 			throw error;
@@ -283,17 +307,16 @@ export class McpClientManager {
 		cursor: string | undefined,
 		collected: readonly McpToolSummary[],
 	): Promise<readonly McpToolSummary[]> {
-		const page = await withAbortTimeout(
-			this.timeouts.listToolsSeconds,
-			"MCP tools/list",
-			(signal) =>
+		const page = await withAbortTimeout({
+			seconds: this.timeouts.listToolsSeconds,
+			operationName: "MCP tools/list",
+			operation: (signal) =>
 				client.listTools(cursor === undefined ? undefined : { cursor }, {
 					signal,
 					timeout: secondsToMilliseconds(this.timeouts.listToolsSeconds),
 					maxTotalTimeout: secondsToMilliseconds(this.timeouts.maxTotalSeconds),
 				}),
-			async () => {},
-		);
+		});
 		const tools = [...collected, ...page.tools];
 		return page.nextCursor === undefined
 			? tools
@@ -326,33 +349,84 @@ export class McpClientManager {
 	}
 }
 
-async function withAbortTimeout<T>(
-	seconds: number,
-	operationName: string,
-	operation: (signal: AbortSignal) => Promise<T>,
-	onTimeout: () => Promise<void>,
-): Promise<T> {
+async function withAbortTimeout<T>(options: {
+	readonly seconds: number;
+	readonly operationName: string;
+	readonly operation: (signal: AbortSignal) => Promise<T>;
+	readonly onTimeout?: () => Promise<void>;
+	readonly callerSignal?: AbortSignal | undefined;
+}): Promise<T> {
+	if (options.callerSignal?.aborted === true) {
+		throw toAbortError(options.callerSignal.reason);
+	}
 	const controller = new AbortController();
 	const timeoutError = new Error(
-		`${operationName} timed out after ${seconds} seconds`,
+		`${options.operationName} timed out after ${options.seconds} seconds`,
 	);
 	let timedOut = false;
 	const timeout = setTimeout(() => {
 		timedOut = true;
 		controller.abort(timeoutError);
-	}, secondsToMilliseconds(seconds));
+	}, secondsToMilliseconds(options.seconds));
+	const onCallerAbort = (): void => {
+		controller.abort(options.callerSignal?.reason);
+	};
+	options.callerSignal?.addEventListener("abort", onCallerAbort, {
+		once: true,
+	});
 
 	try {
-		return await operation(controller.signal);
+		return await options.operation(controller.signal);
 	} catch (error) {
 		if (timedOut) {
-			await onTimeout();
+			await options.onTimeout?.();
 			throw new Error(timeoutError.message, { cause: error });
 		}
 		throw error;
 	} finally {
 		clearTimeout(timeout);
+		options.callerSignal?.removeEventListener("abort", onCallerAbort);
 	}
+}
+
+async function awaitWithAbort<T>(
+	promise: Promise<T>,
+	callerSignal: AbortSignal | undefined,
+): Promise<T> {
+	if (callerSignal === undefined) {
+		return promise;
+	}
+	if (callerSignal.aborted) {
+		throw toAbortError(callerSignal.reason);
+	}
+	let onAbort: (() => void) | undefined;
+	const abortPromise = new Promise<never>((_resolve, reject) => {
+		onAbort = () => {
+			reject(toAbortError(callerSignal.reason));
+		};
+		callerSignal.addEventListener("abort", onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([promise, abortPromise]);
+	} finally {
+		if (onAbort !== undefined) {
+			callerSignal.removeEventListener("abort", onAbort);
+		}
+	}
+}
+
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+	return signal?.aborted === true;
+}
+
+function toAbortError(reason: unknown): Error {
+	if (reason instanceof Error) {
+		return reason;
+	}
+	if (typeof reason === "string" && reason.length > 0) {
+		return new DOMException(reason, "AbortError");
+	}
+	return new DOMException("Operation aborted", "AbortError");
 }
 
 function secondsToMilliseconds(seconds: number): number {

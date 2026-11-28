@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- [Background tools](https://github.com/n-r-w/pi-agent-suite/blob/main/docs/extensions/background-tools.md) let long-running tools finish in the background during interactive sessions. Use `/tasks` to view or stop background tasks and active subagents.
+- Press `Ctrl+X` in `/subagents` to stop the selected subagent.
+
+### Changed
+
+- When a subagent finishes, its result can resume an idle interactive session. `subagent_wait` is no longer offered to the main agent in interactive sessions.
+- Completion sounds and cmux notifications wait for background work to finish. Background tasks and subagents keep running during automatic compaction.
+
+### Fixed
+
+- MCP call timeouts no longer interrupt concurrent tool calls to the same server.
+
 ## [2.22.8] - 2026-11-28
 
 ### Changed

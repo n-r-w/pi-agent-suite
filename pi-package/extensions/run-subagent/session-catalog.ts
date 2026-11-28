@@ -17,6 +17,7 @@ export interface SessionCatalogQuery {
 
 /** Adds coordinator-only mutation operations to the read-only catalog contract. */
 export interface SessionCatalogState extends SessionCatalogQuery {
+	listAll(): readonly LogicalSession[];
 	add(session: LogicalSession): void;
 	replace(session: LogicalSession): void;
 	update(

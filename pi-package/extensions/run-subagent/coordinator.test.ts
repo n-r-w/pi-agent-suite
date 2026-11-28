@@ -82,6 +82,11 @@ class CatalogFake implements SessionCatalogState {
 		);
 	}
 
+	/** Lists all tracked test sessions across owners. */
+	public listAll(): readonly LogicalSession[] {
+		return [...this.sessions];
+	}
+
 	/** Updates the current invocation facts in place for test observation. */
 	public update(
 		key: SessionKey,
@@ -2776,4 +2781,156 @@ test("ignores runtime model change for unknown invocation", async () => {
 	});
 
 	expect(harness.catalog.sessions.length).toBe(0);
+});
+
+test("getActiveCount tracks starting/active sessions and active waits", async () => {
+	const harness = createHarness();
+	expect(harness.coordinator.getActiveCount()).toBe(0);
+
+	harness.coordinator.registerOwner(OWNER);
+	await harness.coordinator.start(OWNER, {
+		agentId: "SubAgentCoder",
+		taskName: "Count active",
+		prompt: "work",
+	});
+	expect(harness.coordinator.getActiveCount()).toBe(1);
+
+	const waitPromise = harness.coordinator.wait(
+		OWNER,
+		{ sessionIds: [1], timeout: 30 },
+		{ toolCallId: "wait-1", requestId: "wait-1" },
+	);
+	await Promise.resolve();
+	expect(harness.coordinator.getActiveCount()).toBe(2);
+
+	const detachError = new Error("detached");
+	await harness.coordinator.cancelWait(
+		OWNER,
+		{ toolCallId: "wait-1", requestId: "wait-1" },
+		detachError,
+	);
+	await expect(waitPromise).rejects.toBe(detachError);
+	expect(harness.coordinator.getActiveCount()).toBe(1);
+
+	const session = harness.catalog.get(OWNER, 1);
+	if (session === undefined) {
+		throw new Error("expected session 1");
+	}
+	await harness.coordinator.observeInvocation({
+		kind: "terminal",
+		invocationId: session.invocationId,
+		status: "success",
+		text: "done",
+	});
+	expect(harness.coordinator.getActiveCount()).toBe(0);
+});
+
+test("abortSession stops one targeted active subagent and its lease closure while keeping sibling active and suppressing wakeup", async () => {
+	const harness = createHarness();
+	harness.coordinator.registerOwner(OWNER);
+	await harness.coordinator.start(OWNER, {
+		agentId: "SubAgentCoder",
+		taskName: "First child",
+		prompt: "work-1",
+	});
+	harness.invocations.nextAcceptance = {
+		invocationId: "invocation-2",
+		runtimeLeaseId: "lease-2",
+		childPiSessionId: "child-pi-2",
+		childSessionDir: "/tmp/child-2",
+		childSessionFile: "/tmp/child-2/session.jsonl",
+	};
+	await harness.coordinator.start(OWNER, {
+		agentId: "SubAgentCoder",
+		taskName: "Second child",
+		prompt: "work-2",
+	});
+
+	const first = harness.catalog.get(OWNER, 1);
+	const second = harness.catalog.get(OWNER, 2);
+	if (first === undefined || second === undefined) {
+		throw new Error("expected two started sessions");
+	}
+
+	const unknownResult = await harness.coordinator.abortSession(OWNER, 999);
+	expect(unknownResult).toEqual({ kind: "not_found", stoppedSessionIds: [] });
+
+	const stopResult = await harness.coordinator.abortSession(OWNER, 1);
+	expect(stopResult).toEqual({ kind: "stopped", stoppedSessionIds: [1] });
+	expect(harness.catalog.get(OWNER, 1)?.state).toBe("terminal-aborted");
+	expect(harness.catalog.get(OWNER, 2)?.state).toBe("active");
+	expect(harness.invocations.terminatedLeases).toEqual([first.runtimeLeaseId]);
+	expect([...harness.store.historyFeedbackIds]).toHaveLength(0);
+
+	// Repeating abort on an already terminal session reports already_terminal.
+	const repeatResult = await harness.coordinator.abortSession(OWNER, 1);
+	expect(repeatResult).toEqual({
+		kind: "already_terminal",
+		stoppedSessionIds: [],
+	});
+
+	// abortAllSessions stops remaining active sessions.
+	const allResult = await harness.coordinator.abortAllSessions(OWNER);
+	expect(allResult).toEqual({ kind: "stopped", stoppedSessionIds: [2] });
+	expect(harness.catalog.get(OWNER, 2)?.state).toBe("terminal-aborted");
+	expect(harness.invocations.terminatedLeases).toContain(second.runtimeLeaseId);
+});
+
+test("abortSession skips stopping when expectedInvocationId no longer matches active invocation on the same sessionId", async () => {
+	const harness = createHarness();
+	harness.coordinator.registerOwner(OWNER);
+	await harness.coordinator.start(OWNER, {
+		agentId: "SubAgentCoder",
+		taskName: "First run",
+		prompt: "work-1",
+	});
+	const first = harness.catalog.get(OWNER, 1);
+	if (first === undefined) {
+		throw new Error("expected first session");
+	}
+	await harness.coordinator.observeInvocation({
+		kind: "terminal",
+		invocationId: first.invocationId,
+		status: "success",
+		text: "run-1-done",
+	});
+
+	harness.invocations.nextAcceptance = {
+		invocationId: "invocation-2",
+		runtimeLeaseId: "lease-2",
+		childPiSessionId: "child-pi-1",
+		childSessionDir: "/tmp/child-1",
+		childSessionFile: "/tmp/child-1/session.jsonl",
+	};
+	await harness.coordinator.steer(OWNER, {
+		sessionId: 1,
+		prompt: "work-2",
+	});
+	const second = harness.catalog.get(OWNER, 1);
+	expect(second?.state).toBe("active");
+	expect(second?.invocationId).toBe("invocation-2");
+
+	// Stale invocationId from an earlier menu must not stop the steered run under the same sessionId.
+	const staleAbort = await harness.coordinator.abortSession(
+		OWNER,
+		1,
+		first.invocationId,
+	);
+	expect(staleAbort).toEqual({
+		kind: "already_terminal",
+		stoppedSessionIds: [],
+	});
+	expect(harness.catalog.get(OWNER, 1)?.state).toBe("active");
+	expect(harness.catalog.get(OWNER, 1)?.invocationId).toBe("invocation-2");
+	expect(harness.invocations.terminatedLeases).not.toContain("lease-2");
+
+	// Matching invocationId stops the active invocation.
+	const matchingAbort = await harness.coordinator.abortSession(
+		OWNER,
+		1,
+		"invocation-2",
+	);
+	expect(matchingAbort).toEqual({ kind: "stopped", stoppedSessionIds: [1] });
+	expect(harness.catalog.get(OWNER, 1)?.state).toBe("terminal-aborted");
+	expect(harness.invocations.terminatedLeases).toContain("lease-2");
 });

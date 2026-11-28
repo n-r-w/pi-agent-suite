@@ -11,60 +11,89 @@ const EXPAND_KEYBINDING = "app.tools.expand";
 export function renderVisionCall(
 	args: unknown,
 	theme: Theme,
-	context: { readonly expanded?: boolean },
+	context: { readonly expanded?: boolean } | undefined = {},
 ): Component {
-	const parameters = args as {
-		readonly image_path?: string;
-		readonly prompt?: string;
-	};
-	return new VisionCall(
-		parameters.image_path ?? "...",
-		parameters.prompt ?? "...",
+	const record = isRecord(args) ? args : {};
+	const imagePath =
+		typeof record["image_path"] === "string" && record["image_path"].length > 0
+			? record["image_path"]
+			: "...";
+	const prompt =
+		typeof record["prompt"] === "string" && record["prompt"].length > 0
+			? record["prompt"]
+			: "...";
+	return new VisionCall({
+		imagePath,
+		prompt,
 		theme,
-		context.expanded === true,
-	);
+		expanded: context?.expanded === true,
+		badge: buildBackgroundBadge(args),
+	});
 }
 
 export function renderVisionResult(
 	result: AgentToolResult<unknown>,
-	options: { readonly expanded?: boolean },
+	options: { readonly expanded?: boolean; readonly isPartial?: boolean },
 	theme: Theme,
-	context: { readonly isError?: boolean },
+	context:
+		| {
+				readonly isError?: boolean;
+		  }
+		| undefined = {},
 ): Component {
-	return new VisionResult(
-		getToolResultText(result),
-		context.isError === true ? "Error" : "Description",
+	return new VisionResult({
+		text: Array.isArray(result?.content) ? getToolResultText(result) : "",
+		label: context?.isError === true ? "Error" : "Description",
 		theme,
-		options.expanded === true,
-	);
+		expanded: options?.expanded === true,
+	});
 }
 
 class VisionCall implements Component {
 	public constructor(
-		private readonly imagePath: string,
-		private readonly prompt: string,
-		private readonly theme: Theme,
-		private readonly expanded: boolean,
+		private readonly options: {
+			readonly imagePath: string;
+			readonly prompt: string;
+			readonly theme: Theme;
+			readonly expanded: boolean;
+			readonly badge: string | undefined;
+		},
 	) {}
 
 	public render(width: number): string[] {
 		const path = renderLabeledWrappedText({
 			label: "describe_image:",
-			text: this.imagePath,
+			text: this.options.imagePath,
 			width,
-			labelStyle: (value) => this.theme.fg("toolTitle", this.theme.bold(value)),
-			textStyle: (value) => this.theme.fg("toolOutput", value),
+			labelStyle: (value) =>
+				this.options.theme.fg("toolTitle", this.options.theme.bold(value)),
+			textStyle: (value) => this.options.theme.fg("toolOutput", value),
 		});
-		if (this.expanded) {
+		const badgeLines =
+			this.options.badge === undefined
+				? []
+				: new Text(
+						this.options.theme.fg("muted", this.options.badge.trim()),
+						0,
+						0,
+					).render(width);
+		if (this.options.expanded) {
 			return [
 				...path,
+				...badgeLines,
 				"--- Prompt ---",
-				...new Text(this.prompt, 0, 0).render(width),
+				...new Text(this.options.prompt, 0, 0).render(width),
 			];
 		}
 		return [
 			...path,
-			...renderCollapsedText(this.prompt, "Prompt", this.theme, width),
+			...badgeLines,
+			...renderCollapsedText(
+				this.options.prompt,
+				"Prompt",
+				this.options.theme,
+				width,
+			),
 		];
 	}
 
@@ -73,23 +102,53 @@ class VisionCall implements Component {
 
 class VisionResult implements Component {
 	public constructor(
-		private readonly text: string,
-		private readonly label: "Description" | "Error",
-		private readonly theme: Theme,
-		private readonly expanded: boolean,
+		private readonly options: {
+			readonly text: string;
+			readonly label: "Description" | "Error";
+			readonly theme: Theme;
+			readonly expanded: boolean;
+		},
 	) {}
 
 	public render(width: number): string[] {
-		if (this.expanded) {
-			return [
-				`--- ${this.label} ---`,
-				...new Text(this.text, 0, 0).render(width),
-			];
-		}
-		return renderCollapsedText(this.text, this.label, this.theme, width);
+		return this.options.expanded
+			? [
+					`--- ${this.options.label} ---`,
+					...new Text(this.options.text, 0, 0).render(width),
+				]
+			: renderCollapsedText(
+					this.options.text,
+					this.options.label,
+					this.options.theme,
+					width,
+				);
 	}
 
 	public invalidate(): void {}
+}
+
+function buildBackgroundBadge(args: unknown): string | undefined {
+	if (!isRecord(args)) {
+		return undefined;
+	}
+	const explicitBackground = args["background"] === true;
+	const waitSeconds = args["wait_seconds"];
+	const hasValidWait =
+		typeof waitSeconds === "number" &&
+		Number.isFinite(waitSeconds) &&
+		waitSeconds >= 0;
+
+	if (explicitBackground || (hasValidWait && waitSeconds === 0)) {
+		return " [background]";
+	}
+	if (hasValidWait) {
+		return ` (wait ${waitSeconds}s)`;
+	}
+	return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function renderCollapsedText(

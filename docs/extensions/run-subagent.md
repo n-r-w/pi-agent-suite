@@ -218,7 +218,7 @@ In interactive TUI mode, either entry opens the same full-terminal overlay:
 - `/subagents`
 - `Ctrl+Alt+S`
 
-The overlay is available only after the interactive root runtime starts. RPC and print modes do not construct the management screen or register its command and shortcut.
+The overlay is available only after the interactive root runtime starts. RPC and print modes do not construct the management screen or register its command and shortcut. While an active subagent is selected, `Ctrl+X` stops that subagent (and its nested descendants) without waiting for an active main turn.
 
 ### Hierarchy and selected-session header
 
@@ -376,10 +376,14 @@ If terminal completion and steering overlap, exactly one invocation accepts the 
 
 Waits for the first terminal feedback from selected direct children that are active when the wait begins.
 
+In interactive root sessions (`ctx.hasUI` and not a child agent process), `run-subagent` hides `subagent_wait` from active tools so the orchestrator finishes its turn and relies on automatic live `subagents-feedback` wakeup instead of blocking or polling. `subagent_wait` remains active in child subagents (subject to `maxDepth` and agent `tools` policy) and in non-interactive (`-p`) root sessions, and stays registered for agent tool-policy validation.
+
 | Name | Required | Type or shape | Meaning |
 | --- | --- | --- | --- |
 | `sessionIds` | Yes | Non-empty array of distinct positive integers | Directly owned logical sessions to observe. |
 | `timeout` | Yes | Integer from `1` through `3600` | Maximum wait duration in seconds. |
+| `background` | No | Boolean | In a non-child root session, detaches the wait immediately without stopping the observed subagents. |
+| `wait_seconds` | No | Non-negative finite number | In a non-child root session, detaches the wait after waiting this many seconds (`0` detaches immediately). |
 
 Listed terminal sessions are ignored. If none of the listed sessions is active, the tool returns immediately:
 
@@ -433,6 +437,24 @@ If no selected feedback is observed strictly before the timeout, the tool return
 
 Timeout does not stop or change any child. Feedback observed at the timeout boundary belongs to owner history rather than the timed-out wait.
 
+In an interactive non-child root session (`ctx.hasUI`) with [background-tools](background-tools.md) enabled for `subagent_wait`:
+
+- `subagent_wait` admits the wait first so admission errors (`unknown_session`, `not_owner`, `wait_already_active`) and immediate `no_active_sessions` behave normally.
+- Explicit `timeout` is never shortened by the global `background-tools` `waitTimeoutSeconds` (`30`s) default; an automatic detach timer is armed only when `wait_seconds > 0` is passed or `tools.subagent_wait.waitTimeoutSeconds > 0` is configured in `background-tools/config.json`.
+- Passing `background: true` or `wait_seconds: 0`, exceeding the configured wait threshold, or pressing `Ctrl+B` (coordinated bidirectionally with `background-tools`) detaches the wait without stopping the observed child subagents and without emitting a duplicate `background-task-result` message:
+
+```json
+{
+  "outcome": "backgrounded",
+  "reason": "manual",
+  "sessionIds": [1],
+  "message": "Wait detached; subagents are still running."
+}
+```
+
+- Non-interactive root invocations (`pi -p`, `--mode json`, `!ctx.hasUI`) keep `subagent_wait` synchronous and reject explicit `background: true` or `wait_seconds` arguments.
+- Child and worker processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1` or nested worker bridges) bypass wait backgrounding and retain synchronous waits.
+
 Each owner can have at most one active wait. When eligible waits overlap, one becomes active and every other call fails with `wait_already_active`. A wait observes only the selected sessions that were active when that wait began.
 
 ### `subagent_query`
@@ -443,8 +465,10 @@ Asks one auxiliary model a focused question using a directly owned saved child c
 | --- | --- | --- | --- |
 | `sessionId` | Yes | Positive integer | Owner-local ID of one direct child. |
 | `question` | Yes | String containing at least one non-whitespace Unicode code point | Question XML-escaped and appended after the saved conversation inside one `<question>...</question>` block. |
+| `background` | No | Boolean | In a non-child root session, runs the query immediately in the background and returns a task handle. |
+| `wait_seconds` | No | Non-negative finite number | In a non-child root session, overrides the foreground wait threshold from `background-tools` (`0` runs immediately in the background). |
 
-A successful call returns only the auxiliary model's answer as tool-result text. The default tool shell shows the pending question as a bounded plain-text preview or a complete expanded Markdown section. After completion, the collapsed view shows the elapsed time, clips the normalized question to one visual row without wrapping, and bounds the plain-text answer preview. The expanded view shows the complete question and answer as separate Markdown sections.
+A successful call returns only the auxiliary model's answer as tool-result text. In a non-child root session with [background-tools](background-tools.md) enabled for `subagent_query`, exceeding the wait threshold, passing `background: true` or `wait_seconds: 0`, or pressing `Ctrl+B` returns a backgrounded handle and delivers the answer or failure later via a `background-task-result` callback; child and worker processes bypass backgrounding synchronously. For an immediate background launch, the tool-result text contains only the task ID as JSON (`{"taskId":"bg-1"}`). The callback header includes both this task ID and the child session ID, so multiple questions to the same child can finish in any order. The default tool shell shows the pending question as a bounded plain-text preview or a complete expanded Markdown section. After completion, the collapsed view shows the elapsed time, clips the normalized question to one visual row without wrapping, and bounds the plain-text answer preview. The expanded view shows the complete question and answer as separate Markdown sections.
 
 The operation does not start, steer, wait for, resume, stop, or invoke the child agent. It reads one saved root-to-leaf branch through Pi's public `SessionManager`, validates every entry, applies only `context-projection` replacements persisted in that branch, appends one XML-escaped `<question>...</question>` block, and sends no tools to the auxiliary model. The child system prompt and general calling-agent project context are not copied. When the `knowledge` extension resolves applicable stored knowledge, the query system context includes its `<knowledge>` block.
 
@@ -469,16 +493,18 @@ If normal feedback is selected for a matching wait but the owning runtime stops 
 
 History delivery includes `Duration: N seconds` between the completion header and child output or error. `N` follows the same total-invocation rounding rule as `elapsedSeconds`. When final invocation metadata contains context usage and positive projection savings, the `subagent_wait` card and direct feedback header render the shared `~saved/current/window` context value.
 
-History delivery follows the owner's turn boundary:
+History delivery follows the owner's turn boundary and [background-tools](background-tools.md) `deliverAs` setting (default `"steer"`):
 
-- If the owner is idle, feedback is added without starting a new agent turn.
-- If the owner is processing a turn, feedback is added after the current assistant turn finishes its tool calls and before the next model request.
+- In a live interactive root session, terminal child feedback is delivered with `triggerTurn: true` and `deliverAs`: `"steer"` and `"followUp"` start a new agent turn when idle (or queue according to `deliverAs` while a turn is running), whereas `"nextTurn"` attaches the feedback to the next user prompt. Live subagent results and background tool results share a queue during compaction and are delivered in completion order. Session shutdown discards queued results.
+- In child subagents (`triggerTurn: false`) and one-shot non-interactive root invocations (`pi -p`, `--mode json`), `subagent_wait` remains active so the caller waits for any child response needed before finishing its turn.
+- In print and JSON modes, an active root session records terminal child feedback in its history without starting another model request. Use `subagent_wait` to wait for a child before the process exits.
+- During historical startup reconciliation of interrupted pre-shutdown feedback, history entries are appended with `triggerTurn: false` so reopening a session records missed feedback without automatically starting a new turn.
 
 A timeout, a no-active result, or feedback from an unselected child does not change child execution.
 
 ## Pi cancellation
 
-When the main Pi agent run is cancelled, the root runtime stops every active child in its complete ownership hierarchy. The `agent_end` handler recognizes cancellation from either a final assistant `stopReason` of `aborted` or an aborted active `ExtensionContext.signal`. The signal check covers cancellation during a tool call when Pi reports the final assistant outcome as `error`. Active waits cease, each affected invocation becomes terminal abort, forced-abort feedback is withheld, and saved logical sessions remain available for later continuation. The root runtime and its writer remain active for the next user prompt; only `session_shutdown` disposes them.
+When the main Pi agent run is cancelled, the root runtime stops every active child in its complete ownership hierarchy. Automatic interruption by `compaction-trigger` is not a cancellation and leaves child invocations running. The `agent_end` handler recognizes cancellation from either a final assistant `stopReason` of `aborted` or an aborted active `ExtensionContext.signal`. The signal check covers cancellation during a tool call when Pi reports the final assistant outcome as `error`. Active waits cease, each affected invocation becomes terminal abort, forced-abort feedback is withheld, and saved logical sessions remain available for later continuation. The root runtime and its writer remain active for the next user prompt; only `session_shutdown` disposes them. `run-subagent` preserves this `Escape` / abort child-tree shutdown behavior independently of [background-tools](background-tools.md)'s `abortOnEscape` setting.
 
 Pi cancellation uses one ordering boundary for each root or nested operation:
 

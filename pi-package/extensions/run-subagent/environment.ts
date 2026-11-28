@@ -1,4 +1,7 @@
-import { withChildAgentProcessMarker } from "../../shared/child-agent-environment";
+import {
+	isChildAgentProcess,
+	withChildAgentProcessMarker,
+} from "../../shared/child-agent-environment";
 import {
 	SUBAGENT_AGENT_ID_ENV,
 	SUBAGENT_DEPTH_ENV,
@@ -16,6 +19,11 @@ const INVALID_TOOL_PATTERNS_ENV_ISSUE =
 type SubagentToolPatternsResult =
 	| { readonly patterns: readonly string[] | undefined }
 	| { readonly issue: string };
+
+/** Returns true when the current process is marked as a child subagent process. */
+export function isChildAgentEnvironment(): boolean {
+	return isChildAgentProcess(process.env);
+}
 
 /** Reads the effective child-agent id from the current process environment. */
 export function readSubagentAgentId(): string | undefined {

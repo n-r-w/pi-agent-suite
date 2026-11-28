@@ -20,6 +20,7 @@ import { buildActiveToolDefinitions } from "../../shared/active-tool-definitions
 import { readSuiteConfigFileSync } from "../../shared/agent-suite-storage";
 import { withoutSystemMessages } from "../../shared/auxiliary-llm";
 import { createAuxiliaryLlmSessionId } from "../../shared/auxiliary-llm-session";
+import { beginAsyncCallbackBuffering } from "../../shared/background-tasks/completion-gate";
 import {
 	replayContextProjection,
 	replayRetainedContextProjection,
@@ -231,6 +232,7 @@ async function handleSessionBeforeCompact(
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
 ): Promise<{ readonly compaction: CompactionResult } | undefined> {
+	beginAsyncCallbackBuffering(pi, event.signal);
 	const session = ctx as unknown as CustomCompactionSession;
 	const resolved = await resolveCompactionRequest(
 		pi,

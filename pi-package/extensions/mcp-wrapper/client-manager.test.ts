@@ -532,4 +532,257 @@ describe("mcp-wrapper client manager", () => {
 		});
 		expect(client.closeCalls).toEqual(["close"]);
 	});
+
+	test.each([
+		"manager",
+		"SDK",
+	] as const)("a timeout does not interrupt a concurrent call ($0)", async (source) => {
+		const client = new FakeMcpClient();
+		const started = deferred<void>();
+		const releaseSlowCall = deferred<void>();
+		const secondStarted = deferred<void>();
+		const secondCall = deferred<string>();
+		client.close = async () => secondCall.resolve("connection closed");
+		client.callTool = async (params, { signal }) => {
+			if (params.name === "second") {
+				secondStarted.resolve();
+				signal?.addEventListener(
+					"abort",
+					() => secondCall.resolve("second call timed out"),
+					{ once: true },
+				);
+				return secondCall.promise;
+			}
+			started.resolve();
+			if (source === "SDK") {
+				await releaseSlowCall.promise;
+				throw new Error("Request timed out");
+			}
+			return new Promise((_, reject) =>
+				signal?.addEventListener("abort", () => reject(signal.reason), {
+					once: true,
+				}),
+			);
+		};
+		const manager = new McpClientManager({
+			createClient: () => client,
+			timeouts: { ...DEFAULT_TIMEOUTS, callSeconds: 0.2 },
+		});
+		const slow = manager.callTool(
+			{ serverKey: "files", mcpToolName: "slow" },
+			STDIO_SERVER,
+			{},
+		);
+		const failure = slow.catch((error: unknown) => error);
+		await started.promise;
+		if (source === "manager") {
+			await Bun.sleep(50);
+		}
+		const concurrent = manager.callTool(
+			{ serverKey: "files", mcpToolName: "second" },
+			STDIO_SERVER,
+			{},
+		);
+		await secondStarted.promise;
+		releaseSlowCall.resolve();
+		expect(await failure).toMatchObject({
+			message: expect.stringContaining("timed out"),
+		});
+		secondCall.resolve("second result");
+		await expect(concurrent).resolves.toBe("second result");
+		await manager.closeAll();
+	});
+
+	test("forwards caller AbortSignal, rejects pre-aborted calls, and skips recovery on abort", async () => {
+		const client = new FakeMcpClient();
+		let createCalls = 0;
+		let removeListenerCalls = 0;
+		const manager = new McpClientManager({
+			createClient: () => {
+				createCalls += 1;
+				return client;
+			},
+			timeouts: DEFAULT_TIMEOUTS,
+		});
+
+		const preAborted = new AbortController();
+		preAborted.abort(new DOMException("pre-aborted", "AbortError"));
+		await expect(
+			manager.callTool(
+				{ serverKey: "files", mcpToolName: "read" },
+				STDIO_SERVER,
+				{},
+				preAborted.signal,
+			),
+		).rejects.toThrow("pre-aborted");
+		expect(createCalls).toBe(0);
+
+		const abortController = new AbortController();
+		const origRemove = abortController.signal.removeEventListener.bind(
+			abortController.signal,
+		);
+		abortController.signal.removeEventListener = ((
+			...args: Parameters<AbortSignal["removeEventListener"]>
+		) => {
+			removeListenerCalls += 1;
+			return origRemove(...args);
+		}) as AbortSignal["removeEventListener"];
+
+		client.callTool = async (_params, options) =>
+			new Promise((_, reject) => {
+				options.signal?.addEventListener("abort", () => {
+					reject(new McpRequestNotSentError("aborted mid-call"));
+				});
+			});
+
+		const pending = manager.callTool(
+			{ serverKey: "files", mcpToolName: "read" },
+			STDIO_SERVER,
+			{},
+			abortController.signal,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		abortController.abort(new DOMException("cancelled by user", "AbortError"));
+
+		await expect(pending).rejects.toThrow();
+		expect(createCalls).toBe(1);
+		expect(removeListenerCalls).toBeGreaterThanOrEqual(1);
+		expect(client.closeCalls).toEqual([]);
+	});
+
+	test("aborts pending connect wait for cancelled caller without breaking concurrent caller", async () => {
+		const connectGate = deferred<void>();
+		const client = new FakeMcpClient();
+		client.connect = async () => connectGate.promise;
+		const manager = new McpClientManager({
+			createClient: () => client,
+			timeouts: DEFAULT_TIMEOUTS,
+		});
+
+		const cancelled = new AbortController();
+		const firstCall = manager.callTool(
+			{ serverKey: "files", mcpToolName: "read" },
+			STDIO_SERVER,
+			{ id: 1 },
+			cancelled.signal,
+		);
+		const secondCall = manager.callTool(
+			{ serverKey: "files", mcpToolName: "read" },
+			STDIO_SERVER,
+			{ id: 2 },
+		);
+
+		cancelled.abort(new DOMException("caller aborted", "AbortError"));
+		await expect(firstCall).rejects.toThrow("caller aborted");
+
+		connectGate.resolve();
+		await expect(secondCall).resolves.toEqual({
+			content: [{ type: "text", text: "ok" }],
+		});
+	});
+
+	test("rejects with AbortError when callerSignal aborts during second recovery attempt", async () => {
+		const client1 = new FakeMcpClient();
+		const client2 = new FakeMcpClient();
+		let attempt = 0;
+		client1.callTool = async () => {
+			throw new McpRequestNotSentError("connection closed before send");
+		};
+		client2.callTool = async (_params, options) =>
+			new Promise((_, reject) => {
+				options.signal?.addEventListener(
+					"abort",
+					() => {
+						reject(
+							options.signal?.reason ??
+								new DOMException("aborted during recovery", "AbortError"),
+						);
+					},
+					{ once: true },
+				);
+			});
+
+		const manager = new McpClientManager({
+			createClient: () => {
+				attempt += 1;
+				return attempt === 1 ? client1 : client2;
+			},
+			timeouts: DEFAULT_TIMEOUTS,
+		});
+
+		const abortController = new AbortController();
+		const pending = manager.callTool(
+			{ serverKey: "files", mcpToolName: "read" },
+			STDIO_SERVER,
+			{},
+			abortController.signal,
+		);
+
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		abortController.abort(new DOMException("cancelled on retry", "AbortError"));
+
+		let caught: unknown;
+		try {
+			await pending;
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect((caught as Error).name).toBe("AbortError");
+		expect((caught as Error).message).toBe("cancelled on retry");
+	});
+
+	test("cancelling one callTool caller does not close shared connection or break concurrent caller", async () => {
+		const client = new FakeMcpClient();
+		let createCalls = 0;
+		const callBGate = deferred<{
+			content: Array<{ type: "text"; text: string }>;
+		}>();
+		client.callTool = async (params, options) => {
+			if (params.arguments?.["id"] === "a") {
+				return new Promise((_, reject) => {
+					options.signal?.addEventListener(
+						"abort",
+						() => {
+							reject(new DOMException("caller A aborted", "AbortError"));
+						},
+						{ once: true },
+					);
+				});
+			}
+			return callBGate.promise;
+		};
+		const manager = new McpClientManager({
+			createClient: () => {
+				createCalls += 1;
+				return client;
+			},
+			timeouts: DEFAULT_TIMEOUTS,
+		});
+
+		const abortA = new AbortController();
+		const callA = manager.callTool(
+			{ serverKey: "files", mcpToolName: "read" },
+			STDIO_SERVER,
+			{ id: "a" },
+			abortA.signal,
+		);
+		const callB = manager.callTool(
+			{ serverKey: "files", mcpToolName: "read" },
+			STDIO_SERVER,
+			{ id: "b" },
+		);
+
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		abortA.abort(new DOMException("caller A aborted", "AbortError"));
+		await expect(callA).rejects.toThrow("caller A aborted");
+		expect(client.closeCalls).toEqual([]);
+
+		callBGate.resolve({ content: [{ type: "text", text: "from-b" }] });
+		await expect(callB).resolves.toEqual({
+			content: [{ type: "text", text: "from-b" }],
+		});
+		expect(createCalls).toBe(1);
+		expect(client.closeCalls).toEqual([]);
+	});
 });

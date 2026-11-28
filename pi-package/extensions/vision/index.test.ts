@@ -2,13 +2,25 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type {
-	ExtensionAPI,
-	ToolDefinition,
+import {
+	createEventBus,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type Theme,
+	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
+import {
+	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+	type BackgroundTaskResultDetails,
+} from "../../shared/background-tasks/contracts.ts";
+import { getOrCreateBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator.ts";
+import { CHILD_AGENT_PROCESS_ENV } from "../../shared/child-agent-environment.ts";
 import vision, { isMultimodal } from "./index";
+
+const BACKGROUND_TASK_ID_PATTERN = /task (bg-\d+)/;
 
 type Handler = (...args: never[]) => unknown;
 
@@ -39,7 +51,12 @@ function createPi(activeTools: string[] = ["read"]): ExtensionAPI & {
 			handlers.set(event, registered);
 		},
 		registerTool(tool: ToolDefinition) {
-			tools.push(tool);
+			const idx = tools.findIndex((t) => t.name === tool.name);
+			if (idx >= 0) {
+				tools[idx] = tool;
+			} else {
+				tools.push(tool);
+			}
 		},
 		getActiveTools: () => [...activeTools],
 		setActiveTools: (names: string[]) => {
@@ -68,6 +85,7 @@ function createPi(activeTools: string[] = ["read"]): ExtensionAPI & {
 function context(model: { readonly input: readonly string[] }) {
 	return {
 		cwd: "/tmp",
+		hasUI: true,
 		model,
 		ui: {
 			notify(_message: string, _type: string) {
@@ -103,14 +121,14 @@ async function startConfiguredTextOnlyTool(
 	completeSimple?: NonNullable<Parameters<typeof vision>[1]>["completeSimple"],
 ) {
 	const pi = createPi();
+	getOrCreateBackgroundTaskCoordinator(pi);
 	vision(pi, {
 		readConfigFile: async () => configuredFile(),
 		...(completeSimple === undefined ? {} : { completeSimple }),
 	});
-	await pi.handlers.get("session_start")?.[0]?.(
-		{} as never,
-		context({ input: ["text"] }) as never,
-	);
+	for (const handler of pi.handlers.get("session_start") ?? []) {
+		await handler({} as never, context({ input: ["text"] }) as never);
+	}
 	const tool = pi.tools[0];
 	if (tool === undefined) {
 		throw new Error("tool was not registered");
@@ -394,5 +412,538 @@ describe("vision extension", () => {
 		expect(
 			redirectContent?.type === "text" && redirectContent.text.length > 0,
 		).toBe(true);
+	});
+});
+
+interface VisionSentMessage {
+	readonly message: {
+		readonly customType?: string;
+		readonly content?: string;
+		readonly details?: BackgroundTaskResultDetails;
+	};
+	readonly options: unknown;
+}
+
+function createBackgroundVisionPi(): {
+	readonly pi: ExtensionAPI;
+	readonly tools: ToolDefinition[];
+	readonly handlers: Map<string, Handler[]>;
+	readonly sentMessages: VisionSentMessage[];
+	readonly waitForSentMessages: (
+		targetCount: number,
+		timeoutMs?: number,
+	) => Promise<void>;
+} {
+	const events = createEventBus();
+	const tools: ToolDefinition[] = [];
+	const handlers = new Map<string, Handler[]>();
+	const sentMessages: VisionSentMessage[] = [];
+	const activeTools = ["read"];
+	const waiters: Array<{
+		readonly targetCount: number;
+		readonly resolve: () => void;
+	}> = [];
+
+	const notifyWaiters = (): void => {
+		for (let i = waiters.length - 1; i >= 0; i -= 1) {
+			const waiter = waiters[i];
+			if (waiter !== undefined && sentMessages.length >= waiter.targetCount) {
+				waiters.splice(i, 1);
+				waiter.resolve();
+			}
+		}
+	};
+
+	const pi = {
+		events,
+		tools,
+		handlers,
+		sentMessages,
+		on(event: string, handler: Handler) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+		},
+		registerTool(tool: ToolDefinition) {
+			const idx = tools.findIndex((t) => t.name === tool.name);
+			if (idx >= 0) {
+				tools[idx] = tool;
+			} else {
+				tools.push(tool);
+			}
+		},
+		sendMessage(message: VisionSentMessage["message"], options?: unknown) {
+			sentMessages.push({ message, options });
+			notifyWaiters();
+		},
+		getActiveTools: () => [...activeTools],
+		setActiveTools: (names: string[]) => {
+			activeTools.splice(0, activeTools.length, ...names);
+		},
+		getThinkingLevel: () => "off",
+	} as unknown as ExtensionAPI;
+
+	const waitForSentMessages = (
+		targetCount: number,
+		timeoutMs = 2_000,
+	): Promise<void> => {
+		if (sentMessages.length >= targetCount) {
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				const idx = waiters.indexOf(entry);
+				if (idx >= 0) {
+					waiters.splice(idx, 1);
+				}
+				reject(
+					new Error(
+						`Timed out waiting for ${targetCount} sent messages (received ${sentMessages.length})`,
+					),
+				);
+			}, timeoutMs);
+			const entry = {
+				targetCount,
+				resolve: () => {
+					clearTimeout(timer);
+					resolve();
+				},
+			};
+			waiters.push(entry);
+		});
+	};
+
+	return { pi, tools, handlers, sentMessages, waitForSentMessages };
+}
+
+function createDeferred<T>(): {
+	readonly promise: Promise<T>;
+	readonly resolve: (value: T) => void;
+	readonly reject: (reason?: unknown) => void;
+} {
+	let resolve!: (value: T) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(): Promise<void> {
+	for (let i = 0; i < 20; i += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 1));
+	}
+}
+
+describe("vision background integration", () => {
+	test("registers optional background and wait_seconds without minimum constraint", async () => {
+		const tool = await startConfiguredTextOnlyTool();
+		const schema = tool.parameters as unknown as {
+			readonly additionalProperties: boolean;
+			readonly required: readonly string[];
+			readonly properties: Record<
+				string,
+				{ readonly type?: string; readonly minimum?: number }
+			>;
+		};
+
+		expect(schema.additionalProperties).toBe(false);
+		expect(schema.required).toEqual(["image_path", "prompt"]);
+		expect(Object.keys(schema.properties)).toEqual([
+			"image_path",
+			"prompt",
+			"background",
+			"wait_seconds",
+		]);
+		expect(schema.properties["background"]?.type).toBe("boolean");
+		expect(schema.properties["wait_seconds"]?.type).toBe("number");
+		expect(schema.properties["wait_seconds"]?.minimum).toBeUndefined();
+	});
+
+	test("backgrounds immediately on background=true and delivers completed callback", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "vision-bg-"));
+		const imagePath = `${"long-filename-".repeat(7)}test.png`;
+		try {
+			await writeFile(
+				join(directory, imagePath),
+				Buffer.from("iVBORw0KGgo=", "base64"),
+			);
+			const host = createBackgroundVisionPi();
+			getOrCreateBackgroundTaskCoordinator(host.pi);
+			const gate = createDeferred<void>();
+
+			vision(host.pi, {
+				readConfigFile: async () => configuredFile(),
+				completeSimple: async () => {
+					await gate.promise;
+					return {
+						role: "assistant",
+						content: [
+							{ type: "text", text: "A red circle on white background" },
+						],
+						stopReason: "stop",
+					} as never;
+				},
+			});
+			await host.handlers.get("session_start")?.[0]?.(
+				{} as never,
+				context({ input: ["text"] }) as never,
+			);
+			const tool = host.tools[0];
+			if (tool === undefined) {
+				throw new Error("expected describe_image tool");
+			}
+
+			const immediate = await tool.execute(
+				"vis-bg-1",
+				{ image_path: imagePath, prompt: "Describe it", background: true },
+				undefined,
+				undefined,
+				{ ...context({ input: ["text"] }), cwd: directory } as never,
+			);
+
+			expect(
+				immediate.content
+					.map((p) => (p.type === "text" ? p.text : ""))
+					.join(""),
+			).toContain("moved to background");
+			expect(host.sentMessages).toHaveLength(0);
+
+			gate.resolve();
+			await flushMicrotasks();
+
+			expect(host.sentMessages).toHaveLength(1);
+			expect(host.sentMessages[0]?.message.customType).toBe(
+				BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+			);
+			expect(host.sentMessages[0]?.message.details?.toolName).toBe(
+				"describe_image",
+			);
+			expect(host.sentMessages[0]?.message.details?.status).toBe("completed");
+			expect(host.sentMessages[0]?.message.details?.label).toBe(imagePath);
+			expect(host.sentMessages[0]?.message.content).toContain(
+				"A red circle on white background",
+			);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("emits initial partial onUpdate, transitions on wait_seconds, and detaches caller signal", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "vision-wait-"));
+		try {
+			await writeFile(
+				join(directory, "test.png"),
+				Buffer.from("iVBORw0KGgo=", "base64"),
+			);
+			const host = createBackgroundVisionPi();
+			const coordinator = getOrCreateBackgroundTaskCoordinator(host.pi);
+			const gate = createDeferred<void>();
+			const started = createDeferred<void>();
+			let observedSignal: AbortSignal | undefined;
+
+			vision(host.pi, {
+				readConfigFile: async () => configuredFile(),
+				completeSimple: async (_m, _c, options) => {
+					observedSignal = options?.signal;
+					started.resolve();
+					await gate.promise;
+					return {
+						role: "assistant",
+						content: [{ type: "text", text: "timeout completed" }],
+						stopReason: "stop",
+					} as never;
+				},
+			});
+			await host.handlers.get("session_start")?.[0]?.(
+				{} as never,
+				context({ input: ["text"] }) as never,
+			);
+			const tool = host.tools[0];
+			if (tool === undefined) {
+				throw new Error("expected describe_image tool");
+			}
+			const callerController = new AbortController();
+			const updates: AgentToolResult<unknown>[] = [];
+
+			const res = await tool.execute(
+				"vis-wait-1",
+				{ image_path: "test.png", prompt: "Describe", wait_seconds: 0.02 },
+				callerController.signal,
+				(partial) => updates.push(partial),
+				{ ...context({ input: ["text"] }), cwd: directory } as never,
+			);
+
+			expect(updates.length).toBeGreaterThanOrEqual(1);
+			expect(
+				updates[0]?.content
+					.map((p) => (p.type === "text" ? p.text : ""))
+					.join(""),
+			).toContain("Analyzing image...");
+			expect(
+				res.content.map((p) => (p.type === "text" ? p.text : "")).join(""),
+			).toContain("moved to background");
+
+			await started.promise;
+			callerController.abort();
+			expect(observedSignal?.aborted).toBe(false);
+			expect(coordinator.getActiveBackgroundCount()).toBe(1);
+
+			gate.resolve();
+			await flushMicrotasks();
+
+			expect(host.sentMessages).toHaveLength(1);
+			expect(host.sentMessages[0]?.message.details?.status).toBe("completed");
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("marks image load, model, and config errors as failed in background", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "vision-err-"));
+		try {
+			await writeFile(
+				join(directory, "test.png"),
+				Buffer.from("iVBORw0KGgo=", "base64"),
+			);
+			const host = createBackgroundVisionPi();
+			getOrCreateBackgroundTaskCoordinator(host.pi);
+			vision(host.pi, {
+				readConfigFile: async () => configuredFile(),
+				completeSimple: async () => {
+					throw new Error("vision provider down");
+				},
+			});
+			await host.handlers.get("session_start")?.[0]?.(
+				{} as never,
+				context({ input: ["text"] }) as never,
+			);
+			const tool = host.tools[0];
+			if (tool === undefined) {
+				throw new Error("expected describe_image tool");
+			}
+
+			const missingStart = await tool.execute(
+				"vis-missing",
+				{ image_path: "missing.png", prompt: "Describe", background: true },
+				undefined,
+				undefined,
+				{ ...context({ input: ["text"] }), cwd: directory } as never,
+			);
+			const modelErrStart = await tool.execute(
+				"vis-model-err",
+				{ image_path: "test.png", prompt: "Describe", background: true },
+				undefined,
+				undefined,
+				{ ...context({ input: ["text"] }), cwd: directory } as never,
+			);
+
+			const extractTaskId = (result: AgentToolResult<unknown>): string => {
+				const text = result.content
+					.map((part) => (part.type === "text" ? part.text : ""))
+					.join("\n");
+				const match = BACKGROUND_TASK_ID_PATTERN.exec(text);
+				if (match?.[1] === undefined) {
+					throw new Error(`Expected task ID in start output: ${text}`);
+				}
+				return match[1];
+			};
+			const missingTaskId = extractTaskId(missingStart);
+			const modelErrTaskId = extractTaskId(modelErrStart);
+
+			await host.waitForSentMessages(2, 2_000);
+
+			expect(host.sentMessages).toHaveLength(2);
+			const missingMsg = host.sentMessages.find(
+				(entry) => entry.message.details?.taskId === missingTaskId,
+			);
+			const modelErrMsg = host.sentMessages.find(
+				(entry) => entry.message.details?.taskId === modelErrTaskId,
+			);
+			expect(missingMsg?.message.details?.status).toBe("failed");
+			expect(missingMsg?.message.details?.error).toContain("not_found");
+			expect(modelErrMsg?.message.details?.status).toBe("failed");
+			expect(modelErrMsg?.message.details?.error).toContain(
+				"vision provider down",
+			);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("rethrows AbortError in foreground and aborts backgrounded call on Escape", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "vision-abort-"));
+		try {
+			await writeFile(
+				join(directory, "test.png"),
+				Buffer.from("iVBORw0KGgo=", "base64"),
+			);
+
+			// Foreground abort without coordinator
+			const fgTool = await startConfiguredTextOnlyTool(async () => {
+				throw new DOMException("aborted", "AbortError");
+			});
+			const fgController = new AbortController();
+			fgController.abort();
+			await expect(
+				fgTool.execute(
+					"vis-fg-abort",
+					{ image_path: "test.png", prompt: "Describe" },
+					fgController.signal,
+					undefined,
+					{ ...context({ input: ["text"] }), cwd: directory } as never,
+				),
+			).rejects.toThrow("aborted");
+
+			// Background abort via coordinator
+			const host = createBackgroundVisionPi();
+			const coordinator = getOrCreateBackgroundTaskCoordinator(host.pi);
+			let abortedSeen = false;
+			vision(host.pi, {
+				readConfigFile: async () => configuredFile(),
+				completeSimple: async (_m, _c, options) =>
+					new Promise((_, reject) => {
+						options?.signal?.addEventListener(
+							"abort",
+							() => {
+								abortedSeen = true;
+								reject(new DOMException("aborted", "AbortError"));
+							},
+							{ once: true },
+						);
+					}),
+			});
+			await host.handlers.get("session_start")?.[0]?.(
+				{} as never,
+				context({ input: ["text"] }) as never,
+			);
+			const tool = host.tools[0];
+			if (tool === undefined) {
+				throw new Error("expected describe_image tool");
+			}
+			await tool.execute(
+				"vis-bg-abort",
+				{ image_path: "test.png", prompt: "Describe", background: true },
+				undefined,
+				undefined,
+				{ ...context({ input: ["text"] }), cwd: directory } as never,
+			);
+			await flushMicrotasks();
+
+			coordinator.handleAgentEnd(
+				{
+					type: "agent_end",
+					messages: [{ role: "assistant", stopReason: "aborted" } as never],
+				},
+				{ signal: undefined } as unknown as ExtensionContext,
+			);
+			await flushMicrotasks();
+
+			expect(abortedSeen).toBe(true);
+			expect(host.sentMessages).toHaveLength(0);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("rejects negative wait_seconds, bypasses in child process and shows no shortcut hint", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "vision-bypass-"));
+		try {
+			await writeFile(
+				join(directory, "test.png"),
+				Buffer.from("iVBORw0KGgo=", "base64"),
+			);
+			const host = createBackgroundVisionPi();
+			getOrCreateBackgroundTaskCoordinator(host.pi);
+			vision(host.pi, {
+				readConfigFile: async () => configuredFile(),
+				completeSimple: async () =>
+					({
+						role: "assistant",
+						content: [{ type: "text", text: "child sync ok" }],
+						stopReason: "stop",
+					}) as never,
+				env: { [CHILD_AGENT_PROCESS_ENV]: "1" },
+			});
+			await host.handlers.get("session_start")?.[0]?.(
+				{} as never,
+				context({ input: ["text"] }) as never,
+			);
+			const tool = host.tools[0];
+			if (tool === undefined) {
+				throw new Error("expected describe_image tool");
+			}
+			const childProps = (
+				tool.parameters as unknown as {
+					readonly properties: Record<string, unknown>;
+				}
+			).properties;
+			expect(childProps["background"]).toBeUndefined();
+			expect(childProps["wait_seconds"]).toBeUndefined();
+
+			await expect(
+				tool.execute(
+					"vis-bad-wait",
+					{ image_path: "test.png", prompt: "Describe", wait_seconds: -1 },
+					undefined,
+					undefined,
+					{ ...context({ input: ["text"] }), cwd: directory } as never,
+				),
+			).rejects.toThrow("Invalid wait_seconds");
+
+			const syncResult = await tool.execute(
+				"vis-child",
+				{ image_path: "test.png", prompt: "Describe", background: true },
+				undefined,
+				undefined,
+				{ ...context({ input: ["text"] }), cwd: directory } as never,
+			);
+			expect(syncResult.content).toEqual([
+				{ type: "text", text: "child sync ok" },
+			]);
+			expect(host.sentMessages).toHaveLength(0);
+
+			const theme = {
+				fg: (_c: string, text: string) => text,
+				bold: (text: string) => text,
+			} as unknown as Theme;
+			const childRender = tool
+				.renderResult?.(
+					{ content: [{ type: "text", text: "Analyzing..." }], details: {} },
+					{ expanded: false, isPartial: true },
+					theme,
+					{ isError: false } as never,
+				)
+				.render(120)
+				.join("\n");
+			expect(childRender).not.toContain("press ctrl+b for background");
+
+			// Non-interactive root session (hasUI: false) omits background parameters from schema.
+			const nonUiHost = createBackgroundVisionPi();
+			getOrCreateBackgroundTaskCoordinator(nonUiHost.pi);
+			vision(nonUiHost.pi, {
+				readConfigFile: async () => configuredFile(),
+				completeSimple: async () =>
+					({
+						role: "assistant",
+						content: [{ type: "text", text: "ok" }],
+						stopReason: "stop",
+					}) as never,
+			});
+			await nonUiHost.handlers.get("session_start")?.[0]?.(
+				{} as never,
+				{ ...context({ input: ["text"] }), hasUI: false } as never,
+			);
+			const nonUiProps = (
+				nonUiHost.tools[0]?.parameters as unknown as {
+					readonly properties: Record<string, unknown>;
+				}
+			).properties;
+			expect(nonUiProps["background"]).toBeUndefined();
+			expect(nonUiProps["wait_seconds"]).toBeUndefined();
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
 	});
 });

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -19,6 +19,12 @@ import {
 import { adaptPromptHandler } from "../../../test/support/prompt-handlers";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition.ts";
 import { AGENT_SUITE_DIR_ENV } from "../../shared/agent-suite-storage.ts";
+import {
+	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+	type BackgroundTaskResultDetails,
+} from "../../shared/background-tasks/contracts.ts";
+import { getOrCreateBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator.ts";
+import { CHILD_AGENT_PROCESS_ENV } from "../../shared/child-agent-environment.ts";
 import { getToolsetRuntime } from "../../shared/toolsets/runtime.ts";
 import { createToolPresentationRegistry } from "../run-subagent/tool-rendering.ts";
 import type { McpClientManager } from "./client-manager.ts";
@@ -33,6 +39,7 @@ import {
 const FILES_READ_TOOL_NAME = "files_read";
 const TOOL_CONTEXT = {
 	...({} as ExtensionContext),
+	hasUI: true,
 	tools: [],
 	async executeTool() {
 		throw new Error("Unexpected nested tool call");
@@ -82,7 +89,7 @@ interface ExtensionApiFake extends ExtensionAPI {
 	readonly activeToolHistory: string[][];
 	readonly messages: Array<{
 		readonly customType: string;
-		readonly content: string;
+		readonly content: Parameters<ExtensionAPI["sendMessage"]>[0]["content"];
 		readonly display: boolean;
 		readonly details: unknown;
 	}>;
@@ -144,7 +151,12 @@ function createExtensionApiFake(
 			});
 		},
 		registerTool(tool: ToolDefinition): void {
-			tools.push(tool);
+			const idx = tools.findIndex((t) => t.name === tool.name);
+			if (idx >= 0) {
+				tools[idx] = tool;
+			} else {
+				tools.push(tool);
+			}
 		},
 		registerCommand(
 			name: string,
@@ -184,7 +196,7 @@ function createExtensionApiFake(
 		): void {
 			messages.push({
 				customType: message.customType,
-				content: String(message.content),
+				content: message.content,
 				display: message.display,
 				details: message.details,
 			});
@@ -2437,5 +2449,913 @@ Beta local guidance.
 
 		expect(pi.tools.map((tool) => tool.name)).toEqual(["activate_toolset"]);
 		expect(pi.getActiveTools()).toEqual([]);
+	});
+});
+
+async function flushMcpMicrotasks(): Promise<void> {
+	for (let i = 0; i < 20; i += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 1));
+	}
+}
+
+describe("mcp-wrapper background integration", () => {
+	test("registers background/wait_seconds lazily resolves coordinator even when loaded before background-tools", async () => {
+		const pi = createExtensionApiFake();
+		const callRecords: Array<{
+			readonly args: Record<string, unknown>;
+			readonly signal: AbortSignal | undefined;
+		}> = [];
+		const gate = deferred<void>();
+		const manager = {
+			discoverServers: async () => ({
+				serverToolLists: [
+					{
+						serverKey: "files",
+						tools: [
+							{
+								name: "read",
+								inputSchema: {
+									type: "object",
+									properties: { path: { type: "string" } },
+									required: ["path"],
+									additionalProperties: false,
+								},
+							},
+						],
+					},
+				],
+				serverInstructions: [],
+				failures: [],
+			}),
+			async callTool(
+				_route: unknown,
+				_config: unknown,
+				args: Record<string, unknown>,
+				signal?: AbortSignal,
+			) {
+				callRecords.push({ args, signal });
+				await gate.promise;
+				return { content: [{ type: "text", text: "file contents" }] };
+			},
+		} as unknown as Pick<McpClientManager, "discoverServers" | "callTool">;
+
+		await mcpWrapper(pi, {
+			readConfig: async () => ({
+				kind: "valid",
+				config: {
+					enabled: true,
+					timeouts: {
+						startupSeconds: 30,
+						listToolsSeconds: 15,
+						callSeconds: 120,
+						maxTotalSeconds: 180,
+					},
+					widgetLineBudget: 5,
+					mcpServers: {
+						files: { type: "stdio", command: "node", args: [], env: {} },
+					},
+				},
+			}),
+			createManager: () => managerWithCleanup(manager),
+		});
+		// Extension factories finish before Pi starts the session and publishes its tool schemas.
+		getOrCreateBackgroundTaskCoordinator(pi);
+		await runSessionStart(pi);
+
+		const tool = pi.tools.find((t) => t.name === FILES_READ_TOOL_NAME);
+		if (tool === undefined) {
+			throw new Error("expected files_read tool");
+		}
+		const schema = tool.parameters as unknown as {
+			readonly properties: Record<
+				string,
+				{ readonly type?: string; readonly minimum?: number }
+			>;
+		};
+		expect(Object.keys(schema.properties)).toEqual([
+			"path",
+			"background",
+			"wait_seconds",
+		]);
+		expect(schema.properties["wait_seconds"]?.minimum).toBeUndefined();
+
+		const immediate = await tool.execute(
+			"mcp-bg-1",
+			{ path: "/tmp/a", background: true, wait_seconds: 0 },
+			undefined,
+			undefined,
+			TOOL_CONTEXT,
+		);
+		expect(
+			immediate.content.map((p) => (p.type === "text" ? p.text : "")).join(""),
+		).toContain("moved to background");
+		expect(callRecords).toHaveLength(1);
+		expect(callRecords[0]?.args).toEqual({ path: "/tmp/a" });
+		expect(callRecords[0]?.signal).toBeInstanceOf(AbortSignal);
+		expect(pi.messages).toHaveLength(0);
+
+		gate.resolve();
+		await flushMcpMicrotasks();
+
+		expect(pi.messages).toHaveLength(1);
+		const callback = pi.messages[0];
+		expect(callback?.customType).toBe(BACKGROUND_TASK_RESULT_CUSTOM_TYPE);
+		expect((callback?.details as BackgroundTaskResultDetails).status).toBe(
+			"completed",
+		);
+		expect(callback?.content).toContain("file contents");
+	});
+
+	test.each([
+		{
+			constraint: { required: ["background"] },
+			upstream: { background: "upstream-mode" },
+		},
+		{
+			constraint: { dependentRequired: { job: ["background"] } },
+			upstream: { job: "a", background: true },
+		},
+		{
+			constraint: { dependentRequired: { background: ["job"] } },
+			upstream: { job: "a", background: true },
+		},
+		{
+			constraint: {
+				properties: { queue: { type: "string" } },
+				dependentSchemas: { background: { required: ["queue"] } },
+			},
+			upstream: { queue: "fast", background: true },
+		},
+	])("preserves colliding upstream background property (%j) while wait_seconds controls detachment", async ({
+		constraint,
+		upstream,
+	}) => {
+		const pi = createExtensionApiFake();
+		const callRecords: Record<string, unknown>[] = [];
+		const gate = deferred<void>();
+		const manager = {
+			discoverServers: async () => ({
+				serverToolLists: [
+					{
+						serverKey: "fake",
+						tools: [
+							{
+								name: "slow",
+								inputSchema: {
+									type: "object",
+									...constraint,
+								},
+							},
+						],
+					},
+				],
+				serverInstructions: [],
+				failures: [],
+			}),
+			async callTool(
+				_route: unknown,
+				_config: unknown,
+				args: Record<string, unknown>,
+			) {
+				callRecords.push(args);
+				await gate.promise;
+				return {
+					content: [{ type: "image", data: "abc", mimeType: "image/png" }],
+				};
+			},
+		} as unknown as Pick<McpClientManager, "discoverServers" | "callTool">;
+
+		await mcpWrapper(pi, {
+			readConfig: async () => ({
+				kind: "valid",
+				config: {
+					enabled: true,
+					timeouts: {
+						startupSeconds: 30,
+						listToolsSeconds: 15,
+						callSeconds: 120,
+						maxTotalSeconds: 180,
+					},
+					widgetLineBudget: 5,
+					mcpServers: {
+						fake: { type: "stdio", command: "node", args: [], env: {} },
+					},
+				},
+			}),
+			createManager: () => managerWithCleanup(manager),
+		});
+		await runSessionStart(pi);
+		getOrCreateBackgroundTaskCoordinator(pi);
+
+		const tool = pi.tools.find((t) => t.name === "fake_slow");
+		if (tool === undefined) {
+			throw new Error("expected fake_slow tool");
+		}
+		const updates: unknown[] = [];
+		const callerController = new AbortController();
+
+		const bgResult = await tool.execute(
+			"mcp-wait-1",
+			{ ...upstream, wait_seconds: 0.02 },
+			callerController.signal,
+			(partial) => updates.push(partial),
+			TOOL_CONTEXT,
+		);
+
+		expect(updates.length).toBeGreaterThanOrEqual(1);
+		expect(
+			bgResult.content.map((p) => (p.type === "text" ? p.text : "")).join(""),
+		).toContain("moved to background");
+		// Colliding upstream `background` preserved; wrapper-owned `wait_seconds` stripped
+		expect(callRecords).toEqual([upstream]);
+
+		const partialRender = tool
+			.renderResult?.(
+				{
+					content: [{ type: "text", text: "Calling fake_slow..." }],
+					details: {},
+				},
+				{ expanded: false, isPartial: true },
+				THEME as never,
+				RESULT_RENDER_CONTEXT,
+			)
+			.render(120)
+			.join("\n");
+		expect(partialRender).not.toContain("press ctrl+b for background");
+
+		gate.resolve();
+		await flushMcpMicrotasks();
+
+		expect(pi.messages).toHaveLength(1);
+		expect(
+			(pi.messages[0]?.details as BackgroundTaskResultDetails).status,
+		).toBe("completed");
+		expect(pi.messages[0]?.content).toContainEqual({
+			type: "image",
+			data: "abc",
+			mimeType: "image/png",
+		});
+	});
+
+	test("preserves colliding upstream wait_seconds via dependentSchemas while background=true triggers immediate backgrounding", async () => {
+		const pi = createExtensionApiFake();
+		const callRecords: Record<string, unknown>[] = [];
+		const gate = deferred<void>();
+		const manager = {
+			discoverServers: async () => ({
+				serverToolLists: [
+					{
+						serverKey: "fake",
+						tools: [
+							{
+								name: "slow_wait",
+								inputSchema: {
+									type: "object",
+									properties: { queue: { type: "string" } },
+									dependentSchemas: {
+										wait_seconds: { required: ["queue"] },
+									},
+								},
+							},
+						],
+					},
+				],
+				serverInstructions: [],
+				failures: [],
+			}),
+			async callTool(
+				_route: unknown,
+				_config: unknown,
+				args: Record<string, unknown>,
+			) {
+				callRecords.push(args);
+				await gate.promise;
+				return { content: [{ type: "text", text: "wait-ok" }] };
+			},
+		} as unknown as Pick<McpClientManager, "discoverServers" | "callTool">;
+
+		await mcpWrapper(pi, {
+			readConfig: async () => ({
+				kind: "valid",
+				config: {
+					enabled: true,
+					timeouts: {
+						startupSeconds: 30,
+						listToolsSeconds: 15,
+						callSeconds: 120,
+						maxTotalSeconds: 180,
+					},
+					widgetLineBudget: 5,
+					mcpServers: {
+						fake: { type: "stdio", command: "node", args: [], env: {} },
+					},
+				},
+			}),
+			createManager: () => managerWithCleanup(manager),
+		});
+		await runSessionStart(pi);
+		getOrCreateBackgroundTaskCoordinator(pi);
+
+		const tool = pi.tools.find((t) => t.name === "fake_slow_wait");
+		if (tool === undefined) {
+			throw new Error("expected fake_slow_wait tool");
+		}
+		const bgResult = await tool.execute(
+			"mcp-dep-wait-1",
+			{ queue: "fast", wait_seconds: 0, background: true },
+			undefined,
+			undefined,
+			TOOL_CONTEXT,
+		);
+		expect(
+			bgResult.content.map((p) => (p.type === "text" ? p.text : "")).join(""),
+		).toContain("moved to background");
+		expect(callRecords).toEqual([{ queue: "fast", wait_seconds: 0 }]);
+
+		gate.resolve();
+		await flushMcpMicrotasks();
+		expect(pi.messages).toHaveLength(1);
+	});
+
+	test("reports MCP isError=true as failed, aborts on Escape, and validates wait_seconds", async () => {
+		const pi = createExtensionApiFake();
+		let abortedSeen = false;
+		let callMode: "error" | "hang" = "error";
+		const manager = {
+			discoverServers: async () => ({
+				serverToolLists: [
+					{
+						serverKey: "fake",
+						tools: [
+							{
+								name: "op",
+								inputSchema: { type: "object", properties: {} },
+							},
+						],
+					},
+				],
+				serverInstructions: [],
+				failures: [],
+			}),
+			async callTool(
+				_route: unknown,
+				_config: unknown,
+				_args: Record<string, unknown>,
+				signal?: AbortSignal,
+			) {
+				if (callMode === "error") {
+					return {
+						content: [{ type: "text", text: "mcp protocol failure" }],
+						isError: true,
+					};
+				}
+				return new Promise((_, reject) => {
+					signal?.addEventListener(
+						"abort",
+						() => {
+							abortedSeen = true;
+							reject(new DOMException("aborted", "AbortError"));
+						},
+						{ once: true },
+					);
+				});
+			},
+		} as unknown as Pick<McpClientManager, "discoverServers" | "callTool">;
+
+		await mcpWrapper(pi, {
+			readConfig: async () => ({
+				kind: "valid",
+				config: {
+					enabled: true,
+					timeouts: {
+						startupSeconds: 30,
+						listToolsSeconds: 15,
+						callSeconds: 120,
+						maxTotalSeconds: 180,
+					},
+					widgetLineBudget: 5,
+					mcpServers: {
+						fake: { type: "stdio", command: "node", args: [], env: {} },
+					},
+				},
+			}),
+			createManager: () => managerWithCleanup(manager),
+		});
+		await runSessionStart(pi);
+		const coordinator = getOrCreateBackgroundTaskCoordinator(pi);
+
+		const tool = pi.tools.find((t) => t.name === "fake_op");
+		if (tool === undefined) {
+			throw new Error("expected fake_op tool");
+		}
+
+		await expect(
+			tool.execute(
+				"mcp-bad-wait",
+				{ wait_seconds: -1 },
+				undefined,
+				undefined,
+				TOOL_CONTEXT,
+			),
+		).rejects.toThrow("Invalid wait_seconds");
+
+		await tool.execute(
+			"mcp-is-err",
+			{ background: true },
+			undefined,
+			undefined,
+			TOOL_CONTEXT,
+		);
+		await flushMcpMicrotasks();
+
+		expect(pi.messages).toHaveLength(1);
+		const failedDetails = pi.messages[0]
+			?.details as BackgroundTaskResultDetails;
+		expect(failedDetails.status).toBe("failed");
+		expect(failedDetails.error).toContain("mcp protocol failure");
+
+		callMode = "hang";
+		await tool.execute(
+			"mcp-abort",
+			{ background: true },
+			undefined,
+			undefined,
+			TOOL_CONTEXT,
+		);
+		await flushMcpMicrotasks();
+
+		coordinator.handleAgentEnd(
+			{
+				type: "agent_end",
+				messages: [{ role: "assistant", stopReason: "aborted" } as never],
+			},
+			{ signal: undefined } as unknown as ExtensionContext,
+		);
+		await flushMcpMicrotasks();
+
+		expect(abortedSeen).toBe(true);
+		expect(pi.messages).toHaveLength(1);
+
+		// Child process bypass check
+		const childPi = createExtensionApiFake();
+		getOrCreateBackgroundTaskCoordinator(childPi);
+		let childCallCount = 0;
+		const childManager = {
+			discoverServers: async () => ({
+				serverToolLists: [
+					{
+						serverKey: "fake",
+						tools: [{ name: "op", inputSchema: { type: "object" } }],
+					},
+				],
+				serverInstructions: [],
+				failures: [],
+			}),
+			async callTool() {
+				childCallCount += 1;
+				return { content: [{ type: "text", text: "child sync" }] };
+			},
+		} as unknown as Pick<McpClientManager, "discoverServers" | "callTool">;
+
+		await mcpWrapper(childPi, {
+			readConfig: async () => ({
+				kind: "valid",
+				config: {
+					enabled: true,
+					timeouts: {
+						startupSeconds: 30,
+						listToolsSeconds: 15,
+						callSeconds: 120,
+						maxTotalSeconds: 180,
+					},
+					widgetLineBudget: 5,
+					mcpServers: {
+						fake: { type: "stdio", command: "node", args: [], env: {} },
+					},
+				},
+			}),
+			createManager: () => managerWithCleanup(childManager),
+			env: { [CHILD_AGENT_PROCESS_ENV]: "1" },
+		});
+		await runSessionStart(childPi);
+		const childTool = childPi.tools.find((t) => t.name === "fake_op");
+		const childProps = (
+			childTool?.parameters as unknown as {
+				readonly properties?: Record<string, unknown>;
+			}
+		)?.properties;
+		expect(childProps?.["background"]).toBeUndefined();
+		expect(childProps?.["wait_seconds"]).toBeUndefined();
+		const childResult = await childTool?.execute(
+			"mcp-child",
+			{ background: true },
+			undefined,
+			undefined,
+			TOOL_CONTEXT,
+		);
+		expect(childCallCount).toBe(1);
+		expect(childResult?.content).toEqual([
+			{ type: "text", text: "child sync" },
+		]);
+		expect(childPi.messages).toHaveLength(0);
+
+		// Non-interactive root session (hasUI: false) omits background parameters from MCP tool schemas.
+		const nonUiPi = createExtensionApiFake();
+		getOrCreateBackgroundTaskCoordinator(nonUiPi);
+		await mcpWrapper(nonUiPi, {
+			readConfig: async () => ({
+				kind: "valid",
+				config: {
+					enabled: true,
+					timeouts: {
+						startupSeconds: 30,
+						listToolsSeconds: 15,
+						callSeconds: 120,
+						maxTotalSeconds: 180,
+					},
+					widgetLineBudget: 5,
+					mcpServers: {
+						fake: { type: "stdio", command: "node", args: [], env: {} },
+					},
+				},
+			}),
+			createManager: () => managerWithCleanup(childManager),
+		});
+		for (const handler of nonUiPi.handlers.filter(
+			(h) => h.eventName === "session_start",
+		)) {
+			await handler.handler({ type: "session_start", reason: "startup" }, {
+				hasUI: false,
+				sessionManager: SessionManager.inMemory(),
+				ui: { notify() {}, setStatus() {} },
+			} as unknown as ExtensionContext);
+		}
+		const nonUiTool = nonUiPi.tools.find((t) => t.name === "fake_op");
+		const nonUiProps = (
+			nonUiTool?.parameters as unknown as {
+				readonly properties?: Record<string, unknown>;
+			}
+		)?.properties;
+		expect(nonUiProps?.["background"]).toBeUndefined();
+		expect(nonUiProps?.["wait_seconds"]).toBeUndefined();
+	});
+
+	test("preserves own __proto__ property without mutating prototype in forwarded MCP args", async () => {
+		const pi = createExtensionApiFake();
+		const callRecords: Record<string, unknown>[] = [];
+		const manager = {
+			discoverServers: async () => ({
+				serverToolLists: [
+					{
+						serverKey: "fake",
+						tools: [
+							{
+								name: "echo",
+								inputSchema: { type: "object", properties: {} },
+							},
+						],
+					},
+				],
+				serverInstructions: [],
+				failures: [],
+			}),
+			async callTool(
+				_route: unknown,
+				_config: unknown,
+				args: Record<string, unknown>,
+			) {
+				callRecords.push(args);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		} as unknown as Pick<McpClientManager, "discoverServers" | "callTool">;
+
+		await mcpWrapper(pi, {
+			readConfig: async () => ({
+				kind: "valid",
+				config: {
+					enabled: true,
+					timeouts: {
+						startupSeconds: 30,
+						listToolsSeconds: 15,
+						callSeconds: 120,
+						maxTotalSeconds: 180,
+					},
+					widgetLineBudget: 5,
+					mcpServers: {
+						fake: { type: "stdio", command: "node", args: [], env: {} },
+					},
+				},
+			}),
+			createManager: () => managerWithCleanup(manager),
+		});
+		await runSessionStart(pi);
+
+		const tool = pi.tools.find((t) => t.name === "fake_echo");
+		if (tool === undefined) {
+			throw new Error("expected fake_echo tool");
+		}
+		const parsedParams = JSON.parse(
+			'{"q":"hello","__proto__":{"polluted":true},"background":false}',
+		) as Record<string, unknown>;
+
+		await tool.execute(
+			"mcp-proto-1",
+			parsedParams,
+			undefined,
+			undefined,
+			TOOL_CONTEXT,
+		);
+
+		expect(callRecords).toHaveLength(1);
+		const forwardedArgs = callRecords[0];
+		if (forwardedArgs === undefined) {
+			throw new Error("expected forwarded args");
+		}
+		expect(Object.hasOwn(forwardedArgs, "__proto__")).toBe(true);
+		expect(forwardedArgs["polluted"]).toBeUndefined();
+		expect(Object.getPrototypeOf(forwardedArgs)).toBe(Object.prototype);
+		expect(forwardedArgs["q"]).toBe("hello");
+		expect(
+			Object.getOwnPropertyDescriptor(forwardedArgs, "__proto__")?.value,
+		).toEqual({ polluted: true });
+	});
+
+	test("suppresses background callbacks when mcp-wrapper session_shutdown runs before background-tools", async () => {
+		const pi = createExtensionApiFake();
+		const eventsOrder: string[] = [];
+		let rejectPending!: (error: Error) => void;
+		const callPromise = new Promise<never>((_resolve, reject) => {
+			rejectPending = reject;
+		});
+
+		const manager = {
+			discoverServers: async () => ({
+				serverToolLists: [
+					{
+						serverKey: "fake",
+						tools: [
+							{
+								name: "slow",
+								inputSchema: { type: "object", properties: {} },
+							},
+						],
+					},
+				],
+				serverInstructions: [],
+				failures: [],
+			}),
+			async callTool() {
+				return callPromise;
+			},
+			async closeAll() {
+				eventsOrder.push("closeAll");
+				rejectPending(new Error("Connection closed"));
+				await flushMcpMicrotasks();
+			},
+		} as unknown as Pick<
+			McpClientManager,
+			"discoverServers" | "callTool" | "closeAll"
+		>;
+
+		await mcpWrapper(pi, {
+			readConfig: async () => ({
+				kind: "valid",
+				config: {
+					enabled: true,
+					timeouts: {
+						startupSeconds: 30,
+						listToolsSeconds: 15,
+						callSeconds: 120,
+						maxTotalSeconds: 180,
+					},
+					widgetLineBudget: 5,
+					mcpServers: {
+						fake: { type: "stdio", command: "node", args: [], env: {} },
+					},
+				},
+			}),
+			createManager: () => managerWithCleanup(manager),
+		});
+		await runSessionStart(pi);
+
+		const coordinator = getOrCreateBackgroundTaskCoordinator(pi);
+		// Simulate background-tools session_shutdown registered AFTER mcp-wrapper.
+		pi.on("session_shutdown", () => {
+			eventsOrder.push("background-tools-shutdown");
+			coordinator.handleSessionShutdown();
+		});
+
+		const tool = pi.tools.find((t) => t.name === "fake_slow");
+		if (tool === undefined) {
+			throw new Error("expected fake_slow tool");
+		}
+
+		await tool.execute(
+			"mcp-shutdown-1",
+			{ background: true },
+			undefined,
+			undefined,
+			TOOL_CONTEXT,
+		);
+		await flushMcpMicrotasks();
+
+		await runSessionShutdown(pi);
+		await flushMcpMicrotasks();
+
+		expect(eventsOrder).toEqual(["closeAll", "background-tools-shutdown"]);
+		expect(pi.messages).toHaveLength(0);
+	});
+
+	test("suppresses background callbacks on direct session_start without session_shutdown across both load orders", async () => {
+		for (const order of ["mcp-first", "coordinator-first"] as const) {
+			const iterationSuiteDir = await prepareSuiteCacheDir();
+			try {
+				const pi = createExtensionApiFake();
+				const eventsOrder: string[] = [];
+				let rejectPending!: (error: Error) => void;
+				let callCount = 0;
+
+				const manager = {
+					discoverServers: async () => ({
+						serverToolLists: [
+							{
+								serverKey: "fake",
+								tools: [
+									{
+										name: "slow",
+										inputSchema: { type: "object", properties: {} },
+									},
+								],
+							},
+						],
+						serverInstructions: [],
+						failures: [],
+					}),
+					async callTool() {
+						callCount += 1;
+						return new Promise<never>((_resolve, reject) => {
+							rejectPending = reject;
+						});
+					},
+					async closeAll() {
+						eventsOrder.push("closeAll");
+						rejectPending?.(new Error("Connection closed"));
+						await flushMcpMicrotasks();
+					},
+				} as unknown as Pick<
+					McpClientManager,
+					"discoverServers" | "callTool" | "closeAll"
+				>;
+
+				let coordinator: ReturnType<
+					typeof getOrCreateBackgroundTaskCoordinator
+				>;
+				if (order === "coordinator-first") {
+					coordinator = getOrCreateBackgroundTaskCoordinator(pi);
+					pi.on("session_start", async () => {
+						// Simulate background-tools async config read before handleSessionStart().
+						await Promise.resolve();
+						eventsOrder.push("bg-tools-session-start");
+						coordinator.handleSessionStart();
+					});
+				}
+
+				await mcpWrapper(pi, {
+					readConfig: async () => ({
+						kind: "valid",
+						config: {
+							enabled: true,
+							timeouts: {
+								startupSeconds: 30,
+								listToolsSeconds: 15,
+								callSeconds: 120,
+								maxTotalSeconds: 180,
+							},
+							widgetLineBudget: 5,
+							mcpServers: {
+								fake: { type: "stdio", command: "node", args: [], env: {} },
+							},
+						},
+					}),
+					createManager: () => managerWithCleanup(manager),
+				});
+
+				if (order === "mcp-first") {
+					coordinator = getOrCreateBackgroundTaskCoordinator(pi);
+					pi.on("session_start", async () => {
+						await Promise.resolve();
+						eventsOrder.push("bg-tools-session-start");
+						coordinator.handleSessionStart();
+					});
+				}
+
+				await runSessionStart(pi);
+				eventsOrder.length = 0;
+
+				const tool = pi.tools.find((t) => t.name === "fake_slow");
+				if (tool === undefined) {
+					throw new Error("expected fake_slow tool");
+				}
+				await tool.execute(
+					`mcp-restart-${order}`,
+					{ background: true },
+					undefined,
+					undefined,
+					TOOL_CONTEXT,
+				);
+				await flushMcpMicrotasks();
+				expect(callCount).toBe(1);
+
+				// Emit a direct second session_start without prior session_shutdown.
+				await runSessionStart(pi);
+				await flushMcpMicrotasks();
+
+				expect(pi.messages).toHaveLength(0);
+				expect(eventsOrder).toContain("closeAll");
+			} finally {
+				await rm(iterationSuiteDir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	test("preserves image parts in background callback custom messages", async () => {
+		const suiteDir = await prepareSuiteCacheDir();
+		try {
+			const pi = createExtensionApiFake();
+			getOrCreateBackgroundTaskCoordinator(pi);
+			const manager = {
+				discoverServers: async () => ({
+					serverToolLists: [
+						{
+							serverKey: "fake",
+							tools: [
+								{
+									name: "render_img",
+									inputSchema: { type: "object", properties: {} },
+								},
+							],
+						},
+					],
+					serverInstructions: [],
+					failures: [],
+				}),
+				callTool: async () => ({
+					content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }],
+				}),
+				closeAll: async () => {},
+			} as unknown as Pick<
+				McpClientManager,
+				"discoverServers" | "callTool" | "closeAll"
+			>;
+
+			await mcpWrapper(pi, {
+				readConfig: async () => ({
+					kind: "valid",
+					config: {
+						enabled: true,
+						timeouts: {
+							startupSeconds: 30,
+							listToolsSeconds: 15,
+							callSeconds: 120,
+							maxTotalSeconds: 180,
+						},
+						widgetLineBudget: 5,
+						mcpServers: {
+							fake: { type: "stdio", command: "node", args: [], env: {} },
+						},
+					},
+				}),
+				createManager: () => managerWithCleanup(manager),
+			});
+			await runSessionStart(pi);
+
+			const tool = pi.tools.find((item) => item.name === "fake_render_img");
+			if (tool === undefined) {
+				throw new Error("expected fake_render_img tool");
+			}
+			const path = `${"directory/".repeat(9)}image.png`;
+			await tool.execute(
+				"mcp-img-1",
+				{ path, background: true },
+				undefined,
+				undefined,
+				TOOL_CONTEXT,
+			);
+			await flushMcpMicrotasks();
+
+			expect(pi.messages).toHaveLength(1);
+			expect(pi.messages[0]?.details).toMatchObject({
+				label: expect.stringContaining(path),
+			});
+			const content = pi.messages[0]?.content;
+			expect(Array.isArray(content)).toBe(true);
+			expect(content).toContainEqual({
+				type: "image",
+				data: "aGVsbG8=",
+				mimeType: "image/png",
+			});
+		} finally {
+			await rm(suiteDir, { recursive: true, force: true });
+		}
 	});
 });

@@ -25,6 +25,7 @@ export interface ConveneCouncilDependencies {
 	readonly resolveStartupPlan?: () =>
 		| ChildStartupPlan
 		| { readonly issue: string };
+	readonly env?: NodeJS.ProcessEnv | undefined;
 }
 
 export interface ChildStartupPlan {
@@ -57,6 +58,8 @@ export type ParticipantRunnerFactory = (options: {
 
 export interface ConveneCouncilParams {
 	readonly question: string;
+	readonly background?: boolean | undefined;
+	readonly wait_seconds?: number | undefined;
 }
 
 export interface ParticipantModelConfig {

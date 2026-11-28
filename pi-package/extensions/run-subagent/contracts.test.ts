@@ -6,7 +6,9 @@ import {
 	parseSubagentStartRequest,
 	parseSubagentSteerRequest,
 	parseSubagentWaitRequest,
+	SubagentQueryParameters,
 	SubagentToolError,
+	SubagentWaitParameters,
 } from "./contracts";
 
 /** Reports semantic prompt acceptance or the stable failed code. */
@@ -287,5 +289,71 @@ describe("Subagents contracts", () => {
 			},
 			"start_failed",
 		]);
+	});
+
+	test("accepts optional background and wait_seconds without minimum in TypeBox schemas", () => {
+		const queryWaitSchema = SubagentQueryParameters.properties
+			.wait_seconds as unknown as Record<string, unknown>;
+		const waitWaitSchema = SubagentWaitParameters.properties
+			.wait_seconds as unknown as Record<string, unknown>;
+		expect(queryWaitSchema?.["minimum"]).toBeUndefined();
+		expect(waitWaitSchema?.["minimum"]).toBeUndefined();
+
+		expect(
+			parseSubagentQueryRequest({
+				sessionId: 1,
+				question: "status?",
+				background: true,
+				wait_seconds: 0,
+			}),
+		).toEqual({
+			sessionId: 1,
+			question: "status?",
+			background: true,
+			wait_seconds: 0,
+		});
+		expect(
+			parseSubagentWaitRequest({
+				sessionIds: [1],
+				timeout: 60,
+				background: true,
+				wait_seconds: 2.5,
+			}),
+		).toEqual({
+			sessionIds: [1],
+			timeout: 60,
+			background: true,
+			wait_seconds: 2.5,
+		});
+
+		for (const invalidWaitSeconds of [-1, -0.01, Number.NaN, Infinity]) {
+			expect(
+				failureCode(() =>
+					parseSubagentQueryRequest({
+						sessionId: 1,
+						question: "status?",
+						wait_seconds: invalidWaitSeconds,
+					}),
+				),
+			).toBe("invalid_request");
+			expect(
+				failureCode(() =>
+					parseSubagentWaitRequest({
+						sessionIds: [1],
+						timeout: 10,
+						wait_seconds: invalidWaitSeconds,
+					}),
+				),
+			).toBe("invalid_request");
+		}
+		expect(
+			failureCode(() =>
+				parseSubagentQueryRequest({
+					sessionId: 1,
+					question: "status?",
+					background: "yes",
+				}),
+			),
+		).toBe("invalid_request");
 	});
 });

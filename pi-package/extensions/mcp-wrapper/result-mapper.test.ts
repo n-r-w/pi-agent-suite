@@ -137,4 +137,20 @@ describe("mcp-wrapper result mapper", () => {
 			},
 		]);
 	});
+
+	test("propagates top-level isError only when MCP result reports isError=true", async () => {
+		const failed = await mapMcpToolResult({
+			content: [{ type: "text", text: "boom" }],
+			isError: true,
+		});
+		const succeeded = await mapMcpToolResult({
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+		});
+
+		expect(failed.isError).toBe(true);
+		expect(failed.details.isError).toBe(true);
+		expect(succeeded.isError).toBeUndefined();
+		expect(succeeded.details.isError).toBe(false);
+	});
 });
