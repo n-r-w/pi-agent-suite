@@ -1,3 +1,4 @@
+import type { SubagentAbortResult } from "../../shared/background-tasks/contracts";
 import { readCancellationError } from "./cancellation-reason";
 import {
 	feedbackResult,
@@ -552,6 +553,17 @@ export class SubagentCoordinator {
 	}
 
 	/** Removes one settled wait's internal persistence correlation. */
+	/** Returns total currently active/starting subagent sessions plus active waits. */
+	public getActiveCount(): number {
+		let activeSessions = 0;
+		for (const session of this.options.catalog.listAll()) {
+			if (session.state === "starting" || session.state === "active") {
+				activeSessions += 1;
+			}
+		}
+		return activeSessions + this.activeWaits.size;
+	}
+
 	/** Reads accepted presentation facts from the authoritative logical session. */
 	public acceptedPresentationEvidence(
 		owner: OwnerIdentity,
@@ -720,17 +732,99 @@ export class SubagentCoordinator {
 	/** Stops the complete descendant closure during owner-runtime shutdown. */
 	public async shutdown(owner: OwnerIdentity): Promise<readonly string[]> {
 		this.rememberOwner(owner);
-		const prepared = await this.enqueue(async () => {
-			const seedRuntimeLeaseIds = [
-				...new Set(
-					this.options.catalog
-						.list(owner)
-						.map((session) => session.runtimeLeaseId),
+		const seedRuntimeLeaseIds = await this.enqueue(() => [
+			...new Set(
+				this.options.catalog
+					.list(owner)
+					.map((session) => session.runtimeLeaseId),
+			),
+		]);
+		return this.abortLeaseSeeds(seedRuntimeLeaseIds, owner);
+	}
+
+	/** Stops one active direct child session (and its descendants) owned by owner. */
+	public async abortSession(
+		owner: OwnerIdentity,
+		sessionId: number,
+		expectedInvocationId?: string,
+	): Promise<SubagentAbortResult> {
+		this.rememberOwner(owner);
+		const session = await this.enqueue(() =>
+			this.options.catalog.get(owner, sessionId),
+		);
+		if (session === undefined) {
+			return { kind: "not_found", stoppedSessionIds: [] };
+		}
+		if (
+			session.state !== "active" ||
+			(expectedInvocationId !== undefined &&
+				session.invocationId !== expectedInvocationId)
+		) {
+			return { kind: "already_terminal", stoppedSessionIds: [] };
+		}
+		await this.abortLeaseSeeds([session.runtimeLeaseId]);
+		return { kind: "stopped", stoppedSessionIds: [sessionId] };
+	}
+
+	/** Stops one active session identified by its complete stable key (used by management UI). */
+	public async abortSessionByKey(
+		sessionKey: SessionKey,
+	): Promise<SubagentAbortResult> {
+		const session = await this.enqueue(() =>
+			this.options.catalog
+				.findByLocalId(sessionKey.ownerLocalSessionId)
+				.find(
+					(candidate) =>
+						candidate.key.ownerPiSessionId === sessionKey.ownerPiSessionId,
 				),
-			];
-			const closure = this.runtimeLeaseClosure(seedRuntimeLeaseIds);
+		);
+		if (session === undefined) {
+			return { kind: "not_found", stoppedSessionIds: [] };
+		}
+		if (session.state !== "active") {
+			return { kind: "already_terminal", stoppedSessionIds: [] };
+		}
+		await this.abortLeaseSeeds([session.runtimeLeaseId]);
+		return {
+			kind: "stopped",
+			stoppedSessionIds: [session.key.ownerLocalSessionId],
+		};
+	}
+
+	/** Stops all currently active direct child sessions owned by owner. */
+	public async abortAllSessions(
+		owner: OwnerIdentity,
+	): Promise<SubagentAbortResult> {
+		this.rememberOwner(owner);
+		const active = await this.enqueue(() =>
+			this.options.catalog
+				.list(owner)
+				.filter((session) => session.state === "active"),
+		);
+		if (active.length === 0) {
+			return { kind: "not_found", stoppedSessionIds: [] };
+		}
+		await this.abortLeaseSeeds(active.map((session) => session.runtimeLeaseId));
+		return {
+			kind: "stopped",
+			stoppedSessionIds: active.map(
+				(session) => session.key.ownerLocalSessionId,
+			),
+		};
+	}
+
+	/** Stops a list of seed runtime leases and their complete transitive closure. */
+	private async abortLeaseSeeds(
+		seedRuntimeLeaseIds: readonly string[],
+		cancelOwnerWait?: OwnerIdentity,
+	): Promise<readonly string[]> {
+		const uniqueSeeds = [...new Set(seedRuntimeLeaseIds)];
+		const prepared = await this.enqueue(async () => {
+			const closure = this.runtimeLeaseClosure(uniqueSeeds);
 			// The complete graceful closure is fixed before wait, logical, or process mutation.
-			this.cancelWaitByOwner(owner);
+			if (cancelOwnerWait !== undefined) {
+				this.cancelWaitByOwner(cancelOwnerWait);
+			}
 			for (const runtimeLeaseId of closure.runtimeLeaseIds) {
 				this.stoppedRuntimeLeases.add(runtimeLeaseId);
 				this.cancelWaitByLease(runtimeLeaseId);
@@ -740,12 +834,13 @@ export class SubagentCoordinator {
 			} catch {
 				// Offline reconciliation repairs durable state after every closure writer is released.
 			}
-			return { closure, seedRuntimeLeaseIds };
+			this.settleExhaustedWaits();
+			return closure;
 		});
 
 		// Worker shutdown can reenter the coordinator while process teardown waits for its acknowledgment.
 		const teardowns = await Promise.allSettled(
-			prepared.seedRuntimeLeaseIds.map((runtimeLeaseId) =>
+			uniqueSeeds.map((runtimeLeaseId) =>
 				this.options.invocations.terminateLease(runtimeLeaseId),
 			),
 		);
@@ -756,7 +851,21 @@ export class SubagentCoordinator {
 				? rejected.reason
 				: new Error(errorMessage(rejected.reason));
 		}
-		return prepared.closure.runtimeLeaseIds;
+		return prepared.runtimeLeaseIds;
+	}
+
+	/** Settles any owner wait whose selected sessions all became terminal after forced abort. */
+	private settleExhaustedWaits(): void {
+		for (const [ownerPiSessionId, wait] of [...this.activeWaits.entries()]) {
+			const owner = { ownerPiSessionId, ownerSessionFile: "" };
+			const hasActiveSelected = [...wait.selectedIds].some(
+				(id) => this.options.catalog.get(owner, id)?.state === "active",
+			);
+			if (!hasActiveSelected) {
+				this.activeWaits.delete(ownerPiSessionId);
+				this.options.waits.settle(owner, { outcome: "no_active_sessions" });
+			}
+		}
 	}
 
 	/** Applies strict timeout precedence inside the serialized transition queue. */

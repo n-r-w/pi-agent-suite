@@ -32,4 +32,5 @@ Unsupported keys make the configuration invalid. Invalid configuration disables 
 
 - Sends notifications only for completed top-level pi agent runs.
 - Does not send notifications for child agent runs.
+- Suppresses notifications on intermediate `agent_end` turns while any background task ([background-tools](background-tools.md)) or active direct/nested subagent or wait ([run-subagent](run-subagent.md)) is still running, notifying once the final turn completes with no active asynchronous work remaining.
 - Does not interrupt the agent if `cmux` is unavailable.

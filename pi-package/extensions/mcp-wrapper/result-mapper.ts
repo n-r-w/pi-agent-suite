@@ -83,6 +83,7 @@ export async function mapMcpToolResult(
 				: [{ type: "text" as const, text: truncated.content }]),
 			...content.images,
 		],
+		...(result.isError === true ? { isError: true } : {}),
 		details: {
 			rawResult: result,
 			isError: result.isError ?? false,

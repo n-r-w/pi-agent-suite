@@ -629,16 +629,16 @@ describe("consult-advisor", () => {
 		});
 	});
 
-	test("registers the unchanged public consult_advisor schema", () => {
-		// Purpose: the public tool contract must stay limited to question.
-		// Input and expected output: extension load registers one question parameter and publishes the exact call and result renderers.
-		// Edge case: no config file is needed for registration.
+	test("registers the public consult_advisor schema with optional background controls", () => {
+		// Purpose: the public tool contract exposes question plus optional background execution controls.
+		// Input and expected output: extension load registers question, background, and wait_seconds parameters and publishes the exact call and result renderers.
+		// Edge case: wait_seconds omits minimum in JSON Schema for strict provider compatibility.
 		// Dependencies: this test uses an in-memory ExtensionAPI fake with Pi's event bus.
 		const pi = createExtensionApiFake();
 		consultAdvisor(pi);
 		const tool = getConsultTool(pi);
 		const parameters = tool.parameters as unknown as {
-			readonly properties: Record<string, unknown>;
+			readonly properties: Record<string, { readonly minimum?: number }>;
 		};
 		const presentation = getPackageToolPresentation(
 			pi.events,
@@ -646,10 +646,12 @@ describe("consult-advisor", () => {
 		);
 		expect({
 			parameterNames: Object.keys(parameters.properties),
+			waitSecondsMinimum: parameters.properties["wait_seconds"]?.minimum,
 			renderCall: presentation?.renderCall === tool.renderCall,
 			renderResult: presentation?.renderResult === tool.renderResult,
 		}).toEqual({
-			parameterNames: ["question"],
+			parameterNames: ["question", "background", "wait_seconds"],
+			waitSecondsMinimum: undefined,
 			renderCall: true,
 			renderResult: true,
 		});

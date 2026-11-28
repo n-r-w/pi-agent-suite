@@ -8,6 +8,13 @@ import {
 	getSuiteConfigLocation,
 	isFileNotFoundError,
 } from "../../shared/agent-suite-storage";
+import {
+	recordAgentStart,
+	registerAsyncCompletionTracker,
+	resetAsyncCompletionTracker,
+	runCompletionNotificationGate,
+	runSettledCompletionNotificationGate,
+} from "../../shared/background-tasks/coordinator";
 import { isChildAgentProcess } from "../../shared/child-agent-environment";
 import { expandHomePath } from "../../shared/path-expansion";
 
@@ -91,34 +98,74 @@ export default function completionSound(
 	const runtimeEnv = dependencies?.env ?? processEnv;
 	const runtimePlatform = dependencies?.platform ?? getPlatform();
 	const play = dependencies?.play ?? playPlaybackCommand;
+	let deferredForSettled = false;
 
 	pi.on("session_start", async (_event, ctx) => {
+		deferredForSettled = false;
+		resetAsyncCompletionTracker(pi);
 		const config = await readCompletionSoundConfig(runtimePlatform);
 		if (config.kind === "invalid") {
 			reportConfigIssue(ctx as CompletionSoundSessionContext, config.issue);
 		}
 	});
 
-	pi.on("agent_end", async (event) => {
-		if (isChildAgentProcess(runtimeEnv) || !isCompletedAgentRun(event)) {
-			return;
-		}
-
-		const config = await readCompletionSoundConfig(runtimePlatform);
-		if (
-			config.kind === "invalid" ||
-			!config.config.enabled ||
-			config.config.playback === undefined
-		) {
-			return;
-		}
-
-		try {
-			play(config.config.playback.command, config.config.playback.args);
-		} catch {
-			return;
-		}
+	pi.on("agent_start", () => {
+		deferredForSettled = false;
+		recordAgentStart(pi);
 	});
+
+	pi.on("agent_end", async (event, ctx) => {
+		deferredForSettled = false;
+		const config = await runCompletionNotificationGate({
+			pi,
+			ctx,
+			event,
+			isCompletedRun:
+				!isChildAgentProcess(runtimeEnv) && isCompletedAgentRun(event),
+			readConfig: () => readCompletionSoundConfig(runtimePlatform),
+			onPendingCallbackDefer: () => {
+				deferredForSettled = true;
+			},
+		});
+		tryPlayCompletionSound(config, play);
+	});
+
+	pi.on("agent_settled", async (event, ctx) => {
+		const hasDeferredNotification = deferredForSettled;
+		deferredForSettled = false;
+		const config = await runSettledCompletionNotificationGate({
+			pi,
+			ctx,
+			event,
+			isAllowedProcess: !isChildAgentProcess(runtimeEnv),
+			hasDeferredNotification,
+			readConfig: () => readCompletionSoundConfig(runtimePlatform),
+		});
+		tryPlayCompletionSound(config, play);
+	});
+
+	registerAsyncCompletionTracker(pi);
+}
+
+/** Invokes the resolved playback command only for enabled valid configurations. */
+function tryPlayCompletionSound(
+	config: CompletionSoundConfigResult | undefined,
+	play: (command: string, args: readonly string[]) => void,
+): void {
+	if (
+		config === undefined ||
+		config.kind === "invalid" ||
+		!config.config.enabled ||
+		config.config.playback === undefined
+	) {
+		return;
+	}
+
+	try {
+		play(config.config.playback.command, config.config.playback.args);
+	} catch {
+		return;
+	}
 }
 
 /** Reads and validates config while missing config keeps platform-default playback enabled. */

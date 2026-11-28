@@ -68,7 +68,7 @@ A failed cycle sends no continuation and starts no second compaction. Further re
 
 ## Main and child sessions
 
-Main Pi sessions and `run-subagent` child sessions load the same package registration for `compaction-trigger`. They use the same threshold calculation and compaction lifecycle. In a child session, `run-subagent` keeps the invocation active after the first `agent_settled` that follows `compaction-trigger-interruption`. The first assistant result from the continued run restores normal terminal handling. A failed manual compaction terminates the child with its compaction error.
+Main Pi sessions and `run-subagent` child sessions load the same package registration for `compaction-trigger`. They use the same threshold calculation and compaction lifecycle. In a main session, background tasks and subagents continue running during the interruption. Final notifications wait for the resumed work, and buffered results reach the agent after compaction. In a child session, `run-subagent` keeps the invocation active after the first `agent_settled` that follows `compaction-trigger-interruption`. The first assistant result from the continued run restores normal terminal handling. A failed manual compaction terminates the child with its compaction error.
 
 ## Compaction reason
 

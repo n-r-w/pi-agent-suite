@@ -771,6 +771,7 @@ function errorResult(
 	return {
 		content: [{ type: "text", text: message }],
 		details,
+		isError: true,
 	};
 }
 

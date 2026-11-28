@@ -1,12 +1,30 @@
+import { env as processEnv } from "node:process";
+import type {
+	AgentToolResult,
+	AgentToolUpdateCallback,
+} from "@earendil-works/pi-agent-core";
 import type {
 	ExtensionAPI,
+	ExtensionToolContext,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
+import type {
+	BackgroundCallbackMessagePayload,
+	BackgroundStartInfo,
+	BackgroundTaskOutcome,
+} from "../../shared/background-tasks/contracts.ts";
+import { getBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator.ts";
+import {
+	extractResultText,
+	runWithBackgroundSupport,
+} from "../../shared/background-tasks/runner.ts";
+import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
 import { createChildAuthStartupDiagnosticRecorder } from "../../shared/child-auth-startup-diagnostic";
 import { readChildStartupConfig } from "../../shared/child-startup-config";
 import { readKnowledgeBlock } from "../../shared/knowledge-runtime";
+import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
 import { registerPackageTool } from "../../shared/tool-presentation/registry";
 import { publishUsageEvent } from "../../shared/usage-events";
 import { readConveneCouncilRegistrationState } from "./config";
@@ -20,11 +38,28 @@ import {
 import { createRpcParticipantRunnerFactory } from "./runner";
 import { resolveChildStartupPlan } from "./startup";
 import type {
+	ChildStartupPlan,
 	ConveneCouncilDependencies,
 	ConveneCouncilParams,
 	CouncilContext,
+	ParticipantRunnerFactory,
 	ProjectContextFile,
 } from "./types";
+
+const BASE_COUNCIL_DESCRIPTION =
+	"Convene a council of experts to solve a very complex problem. The Council knows everything you know.";
+const BACKGROUND_COUNCIL_DESCRIPTION = `${BASE_COUNCIL_DESCRIPTION} Optionally set background=true to run immediately in the background, or wait_seconds to move to the background after waiting that many seconds.`;
+
+const ConveneCouncilSyncParameters = Type.Object(
+	{
+		question: Type.String({
+			description: "Question to discuss with the council",
+			minLength: 1,
+			maxLength: 8192,
+		}),
+	},
+	{ additionalProperties: false },
+);
 
 const ConveneCouncilParameters = Type.Object(
 	{
@@ -33,6 +68,18 @@ const ConveneCouncilParameters = Type.Object(
 			minLength: 1,
 			maxLength: 8192,
 		}),
+		background: Type.Optional(
+			Type.Boolean({
+				description:
+					"Run the council immediately in the background and return a task handle; the final result arrives later as a callback message.",
+			}),
+		),
+		wait_seconds: Type.Optional(
+			Type.Number({
+				description:
+					"Foreground wait threshold in seconds before moving the council to the background (0 starts in the background immediately).",
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );
@@ -50,6 +97,7 @@ export default function conveneCouncil(
 		return;
 	}
 
+	const runtimeEnv = dependencies.env ?? processEnv;
 	const createParticipantRunner =
 		dependencies.createParticipantRunner ??
 		createRpcParticipantRunnerFactory({
@@ -71,35 +119,155 @@ export default function conveneCouncil(
 		});
 	}
 
-	const definition: ToolDefinition<typeof ConveneCouncilParameters> = {
+	const isChild = isChildAgentProcess(runtimeEnv);
+	let advertisedBackground = !isChild;
+
+	const buildDefinition = (includeBackground: boolean) =>
+		buildCouncilToolDefinition({
+			pi,
+			runtimeEnv,
+			createParticipantRunner,
+			resolveStartupPlan,
+			getContextFiles: () => [...contextFiles],
+			includeBackground,
+		});
+	pi.on("session_start", (_event, ctx) => {
+		const nextAdvertise =
+			!isChild &&
+			ctx.hasUI !== false &&
+			getBackgroundTaskCoordinator(pi)?.isEnabledForTool(TOOL_NAME) === true;
+		if (nextAdvertise !== advertisedBackground) {
+			advertisedBackground = nextAdvertise;
+			registerPackageTool(pi, buildDefinition(nextAdvertise));
+		}
+	});
+	registerPackageTool(pi, buildDefinition(advertisedBackground));
+	getAgentRuntimeComposition(pi).publishBaselineToolNames([TOOL_NAME]);
+}
+
+function buildCouncilToolDefinition(input: {
+	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
+	readonly createParticipantRunner: ParticipantRunnerFactory;
+	readonly resolveStartupPlan: () =>
+		| ChildStartupPlan
+		| { readonly issue: string };
+	readonly getContextFiles: () => readonly ProjectContextFile[];
+	readonly includeBackground: boolean;
+}): ToolDefinition<
+	typeof ConveneCouncilParameters | typeof ConveneCouncilSyncParameters
+> {
+	return {
 		name: TOOL_NAME,
 		label: "Convene council",
-		description:
-			"Convene a council of experts to solve a very complex problem. The Council knows everything you know",
-		parameters: ConveneCouncilParameters,
+		description: input.includeBackground
+			? BACKGROUND_COUNCIL_DESCRIPTION
+			: BASE_COUNCIL_DESCRIPTION,
+		parameters: input.includeBackground
+			? ConveneCouncilParameters
+			: ConveneCouncilSyncParameters,
 		executionMode: "sequential",
 		renderCall: renderConveneCouncilCall,
-		renderResult: renderConveneCouncilResult,
-		async execute(...[toolCallId, params, signal, onUpdate, ctx]) {
-			const knowledgeBlock = await readKnowledgeBlock(pi, ctx);
-			return executeConveneCouncil({
-				createParticipantRunner,
-				resolveStartupPlan,
+		renderResult(result, renderOptions, theme, context) {
+			return renderConveneCouncilResult(result, renderOptions, theme, {
+				...(context ?? {}),
+			});
+		},
+		execute(...[toolCallId, params, signal, onUpdate, ctx]) {
+			return executeCouncilWithBackground({
+				pi: input.pi,
+				runtimeEnv: input.runtimeEnv,
+				createParticipantRunner: input.createParticipantRunner,
+				resolveStartupPlan: input.resolveStartupPlan,
 				toolCallId,
 				params: params as ConveneCouncilParams,
 				signal,
-				ctx: ctx as CouncilContext,
-				currentThinkingLevel: pi.getThinkingLevel(),
-				contextFiles,
-				...(knowledgeBlock === null ? {} : { knowledgeBlock }),
-				availableTools: pi.getAllTools(),
-				recordCost: (message) => {
-					publishUsageEvent(pi, "convene-council", message);
-				},
-				...(onUpdate !== undefined ? { onUpdate } : {}),
+				onUpdate,
+				ctx,
+				contextFiles: input.getContextFiles(),
+				thinkingLevel: input.pi.getThinkingLevel(),
+				availableTools: input.pi.getAllTools(),
 			});
 		},
 	};
-	registerPackageTool(pi, definition);
-	getAgentRuntimeComposition(pi).publishBaselineToolNames([TOOL_NAME]);
+}
+
+function executeCouncilWithBackground(input: {
+	readonly pi: ExtensionAPI;
+	readonly runtimeEnv: NodeJS.ProcessEnv;
+	readonly createParticipantRunner: ParticipantRunnerFactory;
+	readonly resolveStartupPlan: () =>
+		| ChildStartupPlan
+		| { readonly issue: string };
+	readonly toolCallId: string;
+	readonly params: ConveneCouncilParams;
+	readonly signal: AbortSignal | undefined;
+	readonly onUpdate: AgentToolUpdateCallback<unknown> | undefined;
+	readonly ctx: ExtensionToolContext;
+	readonly contextFiles: readonly ProjectContextFile[];
+	readonly thinkingLevel: unknown;
+	readonly availableTools: ReturnType<ExtensionAPI["getAllTools"]>;
+}): Promise<AgentToolResult<unknown>> {
+	const label = normalizeTerminalDisplayText(input.params.question);
+	return runWithBackgroundSupport({
+		pi: input.pi,
+		ctx: input.ctx,
+		toolCallId: input.toolCallId,
+		toolName: TOOL_NAME,
+		label,
+		signal: input.signal,
+		onUpdate: input.onUpdate,
+		background: input.params.background,
+		waitSeconds: input.params.wait_seconds,
+		env: input.runtimeEnv,
+		executeTask: async (taskSignal, update) => {
+			const knowledgeBlock = await readKnowledgeBlock(input.pi, input.ctx);
+			return executeConveneCouncil({
+				createParticipantRunner: input.createParticipantRunner,
+				resolveStartupPlan: input.resolveStartupPlan,
+				toolCallId: input.toolCallId,
+				params: input.params,
+				signal: taskSignal,
+				ctx: input.ctx as CouncilContext,
+				currentThinkingLevel: input.thinkingLevel,
+				contextFiles: input.contextFiles,
+				...(knowledgeBlock === null ? {} : { knowledgeBlock }),
+				availableTools: input.availableTools,
+				recordCost: (message) => {
+					publishUsageEvent(input.pi, "convene-council", message);
+				},
+				onUpdate: update,
+			});
+		},
+		formatBackgroundResult: formatCouncilBackgroundResult,
+		formatCallbackMessage: formatCouncilCallbackMessage,
+	});
+}
+
+function formatCouncilBackgroundResult(
+	info: BackgroundStartInfo<unknown>,
+): AgentToolResult<unknown> {
+	return {
+		content: [
+			{
+				type: "text",
+				text: `Tool "${TOOL_NAME}" (${info.label}) moved to background as task ${info.taskId} (${info.reason}, elapsed ${info.elapsedMs}ms).`,
+			},
+		],
+		details: undefined,
+	};
+}
+
+function formatCouncilCallbackMessage(
+	outcome: BackgroundTaskOutcome<unknown>,
+): BackgroundCallbackMessagePayload {
+	const outputText =
+		outcome.result !== undefined
+			? extractResultText(outcome.result)
+			: (outcome.error ?? "(no output)");
+	const header = `[background:${outcome.taskId}] ${TOOL_NAME} (${outcome.label}) ${outcome.status} in ${outcome.durationMs}ms`;
+	return {
+		content: outputText.length > 0 ? `${header}\n\n${outputText}` : header,
+		summary: outputText,
+	};
 }

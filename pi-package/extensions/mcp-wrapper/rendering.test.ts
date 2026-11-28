@@ -305,4 +305,81 @@ describe("mcp-wrapper rendering", () => {
 		expect(output).toContain("<toolTitle><bold>Result:</bold></toolTitle>");
 		expect(output).toContain("full result");
 	});
+
+	test("handles null/undefined call args safely and renders optional background badges", () => {
+		expect(() =>
+			renderMcpToolCall("files_read", null, THEME as never),
+		).not.toThrow();
+		expect(() =>
+			renderMcpToolCall("files_read", undefined, THEME as never, undefined),
+		).not.toThrow();
+
+		const bgOutput = renderMcpToolCall(
+			"files_read",
+			{ path: "/tmp/a", background: true },
+			THEME as never,
+		)
+			.render(120)
+			.join("\n");
+		expect(bgOutput).toContain("[background]");
+
+		const waitOutput = renderMcpToolCall(
+			"files_read",
+			{ path: "/tmp/a", wait_seconds: 8 },
+			THEME as never,
+		)
+			.render(120)
+			.join("\n");
+		expect(waitOutput).toContain("(wait 8s)");
+	});
+
+	test.each([
+		false,
+		true,
+	])("renders progress without a shortcut hint (expanded: %s)", (expanded) => {
+		const result: AgentToolResult<unknown> = {
+			content: [{ type: "text", text: "Calling files_read..." }],
+			details: {},
+		};
+		const rendered = renderMcpToolResult(
+			result,
+			{ expanded, isPartial: true },
+			THEME as never,
+			{ widgetLineBudget: 5 },
+		)
+			.render(120)
+			.join("\n");
+		expect(rendered).toContain("Calling files_read...");
+		expect(rendered).not.toContain("for background");
+	});
+
+	test("suppresses Pi background badges for MCP-owned background and wait_seconds parameters", () => {
+		const ownBackgroundOutput = renderMcpToolCall(
+			"remote_job",
+			{ background: true, wait_seconds: 8 },
+			THEME as never,
+			{
+				ownsBackground: true,
+				ownsWaitSeconds: false,
+			} as never,
+		)
+			.render(120)
+			.join("\n");
+		expect(ownBackgroundOutput).not.toContain("[background]");
+		expect(ownBackgroundOutput).toContain("(wait 8s)");
+
+		const ownWaitOutput = renderMcpToolCall(
+			"remote_job",
+			{ background: false, wait_seconds: 0 },
+			THEME as never,
+			{
+				ownsBackground: false,
+				ownsWaitSeconds: true,
+			} as never,
+		)
+			.render(120)
+			.join("\n");
+		expect(ownWaitOutput).not.toContain("[background]");
+		expect(ownWaitOutput).not.toContain("(wait");
+	});
 });

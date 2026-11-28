@@ -29,6 +29,7 @@
 		"extensions": [
 			"./extensions/system-prompt/index.ts",
 			"./extensions/project-rules/index.ts",
+			"./extensions/background-tools/index.ts",
 			"./extensions/mcp-wrapper/index.ts",
 			"./extensions/enable-tools/index.ts",
 			"./extensions/footer/index.ts",

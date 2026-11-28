@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type {
@@ -180,5 +181,47 @@ describe("shared session status panel", () => {
 			"Agents: current",
 			"Workflow: current",
 		]);
+	});
+
+	test("unsubscribes event bus listener on final dispose across 15+ cycles without MaxListenersExceededWarning", () => {
+		const emitter = new EventEmitter();
+		const warnings: Error[] = [];
+		const onWarning = (warning: Error): void => {
+			warnings.push(warning);
+		};
+		process.on("warning", onWarning);
+
+		const events = {
+			emit(channel: string, data: unknown): void {
+				emitter.emit(channel, data);
+			},
+			on(channel: string, handler: (data: unknown) => void): () => void {
+				emitter.on(channel, handler);
+				return () => {
+					emitter.off(channel, handler);
+				};
+			},
+		};
+		const fake = createPanelFake(events);
+
+		try {
+			for (let i = 0; i < 16; i += 1) {
+				const row = acquireSessionStatusRow(fake.pi, fake.ui, {
+					key: "background-tasks",
+					order: 20,
+				});
+				row.set(() => `cycle-${i}`);
+				row.dispose();
+			}
+
+			expect(
+				warnings.filter((w) => w.name === "MaxListenersExceededWarning"),
+			).toHaveLength(0);
+			expect(
+				emitter.listenerCount("pi-harness:session-status-panel:request"),
+			).toBe(0);
+		} finally {
+			process.off("warning", onWarning);
+		}
 	});
 });

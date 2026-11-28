@@ -119,4 +119,80 @@ describe("vision rendering", () => {
 			"second line",
 		]);
 	});
+
+	test("handles null and undefined args safely and renders background badges", () => {
+		expect(() =>
+			renderVisionCall(null, theme, { expanded: false }),
+		).not.toThrow();
+		expect(() =>
+			renderVisionCall(undefined, theme, undefined as never),
+		).not.toThrow();
+
+		const bgLines = renderVisionCall(
+			{ image_path: "cat.png", prompt: "Check", background: true },
+			theme,
+			{ expanded: false },
+		).render(120);
+		expect(bgLines.join("\n")).toContain("[background]");
+
+		const waitLines = renderVisionCall(
+			{ image_path: "cat.png", prompt: "Check", wait_seconds: 10 },
+			theme,
+			{ expanded: false },
+		).render(120);
+		expect(waitLines.join("\n")).toContain("(wait 10s)");
+	});
+
+	test.each([
+		false,
+		true,
+	])("renders progress without a shortcut hint (expanded: %s)", (expanded) => {
+		const result = {
+			content: [{ type: "text" as const, text: "Analyzing image..." }],
+			details: {},
+		};
+		const rendered = renderVisionResult(
+			result,
+			{ expanded, isPartial: true },
+			theme,
+			{ isError: false },
+		)
+			.render(120)
+			.join("\n");
+		expect(rendered).toContain("Analyzing image...");
+		expect(rendered).not.toContain("for background");
+	});
+
+	test("handles malformed or missing result content safely in renderVisionResult", () => {
+		const renderOptions = { expanded: false, isPartial: true };
+		expect(() =>
+			renderVisionResult({} as never, renderOptions, theme, undefined).render(
+				80,
+			),
+		).not.toThrow();
+		expect(() =>
+			renderVisionResult(
+				{ content: null } as never,
+				renderOptions,
+				theme,
+				undefined,
+			).render(80),
+		).not.toThrow();
+		expect(() =>
+			renderVisionResult(
+				{ content: "not-array" } as never,
+				{ expanded: true, isPartial: true },
+				theme,
+				undefined,
+			).render(80),
+		).not.toThrow();
+		expect(() =>
+			renderVisionResult(
+				undefined as never,
+				renderOptions,
+				theme,
+				undefined,
+			).render(80),
+		).not.toThrow();
+	});
 });

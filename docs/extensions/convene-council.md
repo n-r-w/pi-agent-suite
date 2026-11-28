@@ -84,11 +84,28 @@ Each attempt appends a `child-auth-startup-diagnostic` session entry with the la
 
 ## Tool input
 
+`convene_council` accepts a closed parameter object:
+
+| Name | Required | Type or shape | Meaning |
+| --- | --- | --- | --- |
+| `question` | Yes | String | Question presented to both council participants. |
+| `background` | No | Boolean | When `true`, starts the council discussion immediately in the background and returns a task handle. |
+| `wait_seconds` | No | Non-negative finite number | Overrides the foreground wait threshold from `background-tools` before moving to the background (`0` starts immediately in the background). |
+
 ```json
 {
   "question": "Which implementation approach should we use?"
 }
 ```
+
+## Background execution
+
+`convene_council` integrates with [background-tools](background-tools.md):
+
+- By default it waits up to the configured `background-tools` threshold (default `30` seconds, or `tools.convene_council.waitTimeoutSeconds` when overridden) before moving the discussion to the background.
+- When launched with `background: true`, `wait_seconds: 0`, after the wait threshold, or via `Ctrl+B`, the foreground tool call returns a background task handle and preserves `contextFiles`, thinking level, and available tools snapshotted at call entry.
+- Upon completion (or error, where `isError: true` settles as `failed`), `background-tools` delivers a `background-task-result` callback that resumes the session automatically.
+- In child agent processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1`), `convene_council` always runs synchronously without background hints.
 
 ## Output
 

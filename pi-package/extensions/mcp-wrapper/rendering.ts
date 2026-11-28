@@ -69,24 +69,51 @@ export function renderMcpToolCall(
 	toolName: string,
 	args: unknown,
 	theme: Theme,
-	context?: { readonly expanded?: boolean },
+	context?: {
+		readonly expanded?: boolean;
+		readonly ownsBackground?: boolean;
+		readonly ownsWaitSeconds?: boolean;
+	},
 ): Component {
 	const expanded = context?.expanded === true;
 	const serializedArgs = JSON.stringify(args) ?? "undefined";
 	const text = expanded
 		? serializedArgs
 		: normalizeCollapsedToolText(serializedArgs);
-	return new McpCallHeader(toolName, text, theme, expanded);
+	const header = new McpCallHeader(toolName, text, theme, expanded);
+	const badge = buildBackgroundBadge(args, context);
+	if (badge === undefined) {
+		return header;
+	}
+	const container = new Container();
+	container.addChild(header);
+	container.addChild(new Text(theme.fg("muted", badge), 0, 0));
+	return container;
 }
 
 /** Renders normalized collapsed MCP text or the original expanded Markdown. */
 export function renderMcpToolResult(
 	result: AgentToolResult<unknown>,
-	options: { readonly expanded?: boolean },
+	options: { readonly expanded?: boolean; readonly isPartial?: boolean },
 	theme: Theme,
-	context: { readonly isError?: boolean; readonly widgetLineBudget: number },
+	context: {
+		readonly isError?: boolean;
+		readonly widgetLineBudget: number;
+	},
 ): Component {
 	const text = getResultText(result) || "(no MCP output)";
+	return renderMcpResultContent(text, options ?? {}, theme, context);
+}
+
+function renderMcpResultContent(
+	text: string,
+	options: { readonly expanded?: boolean },
+	theme: Theme,
+	context: {
+		readonly isError?: boolean;
+		readonly widgetLineBudget: number;
+	},
+): Component {
 	if (options.expanded === true) {
 		const container = new Container();
 		container.addChild(
@@ -99,9 +126,41 @@ export function renderMcpToolResult(
 	return new CollapsedMcpResult(
 		normalizeCollapsedToolText(text),
 		theme,
-		context.isError === true,
+		context?.isError === true,
 		context.widgetLineBudget,
 	);
+}
+
+function buildBackgroundBadge(
+	args: unknown,
+	options?: {
+		readonly ownsBackground?: boolean;
+		readonly ownsWaitSeconds?: boolean;
+	},
+): string | undefined {
+	if (!isRecord(args)) {
+		return undefined;
+	}
+	const explicitBackground =
+		options?.ownsBackground !== true && args["background"] === true;
+	const waitSeconds =
+		options?.ownsWaitSeconds === true ? undefined : args["wait_seconds"];
+	const hasValidWait =
+		typeof waitSeconds === "number" &&
+		Number.isFinite(waitSeconds) &&
+		waitSeconds >= 0;
+
+	if (explicitBackground || (hasValidWait && waitSeconds === 0)) {
+		return " [background]";
+	}
+	if (hasValidWait) {
+		return ` (wait ${waitSeconds}s)`;
+	}
+	return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Renders one normalized MCP result within the configured preview budget. */
@@ -170,9 +229,13 @@ function renderHiddenHint(options: {
 }
 
 /** Joins public text result parts without inspecting MCP-private details. */
-function getResultText(result: AgentToolResult<unknown>): string {
-	return result.content
-		.filter((content) => content.type === "text")
-		.map((content) => content.text)
+function getResultText(result: AgentToolResult<unknown> | undefined): string {
+	const content = result?.content;
+	if (!Array.isArray(content)) {
+		return "";
+	}
+	return content
+		.filter((contentPart) => contentPart.type === "text")
+		.map((contentPart) => contentPart.text)
 		.join("\n");
 }

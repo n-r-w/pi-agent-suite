@@ -58,3 +58,23 @@ If the config file is missing, defaults are used: `enabled` is `false` and `mode
 | `retry.enabled` | No | Boolean | `true` | Enables retries. |
 | `retry.maxRetries` | No | Non-negative integer | `3` | Maximum number of retry attempts. |
 | `retry.baseDelayMs` | No | Non-negative integer | `2000` | Base retry delay in milliseconds. |
+
+## Tool parameters
+
+`describe_image` accepts a closed parameter object:
+
+| Name | Required | Type or shape | Meaning |
+| --- | --- | --- | --- |
+| `image_path` | Yes | String | Path to the image file (relative to the working directory or home-prefixed). |
+| `prompt` | Yes | String (max `2048` characters) | Question or instruction for analyzing the image. |
+| `background` | No | Boolean | When `true`, runs the image analysis immediately in the background and returns a task handle. |
+| `wait_seconds` | No | Non-negative finite number | Overrides the foreground wait threshold from `background-tools` before moving to the background (`0` starts immediately in the background). |
+
+## Background execution
+
+`describe_image` integrates with [background-tools](background-tools.md):
+
+- While executing in the foreground, it emits an initial `"Analyzing image..."` update.
+- It transitions to the background on `background: true`, `wait_seconds: 0`, expiration of the configured wait threshold (`waitTimeoutSeconds` or `tools.describe_image.waitTimeoutSeconds`), or `Ctrl+B`.
+- When backgrounded, image loading or vision-model errors (`isError: true`) settle as `failed` callbacks, while caller/task aborts settle as `aborted`.
+- In child agent processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1`), `describe_image` runs synchronously without background hints.

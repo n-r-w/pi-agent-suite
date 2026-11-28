@@ -72,25 +72,35 @@ class AdvisorQuestionHeader implements Component {
 
 /** Renders the visible header for a consult_advisor tool call. */
 export function renderConsultAdvisorCall(
-	args: { readonly question?: string },
+	args: unknown,
 	theme: Theme,
 	context?: { readonly expanded?: boolean },
 ): Component {
 	const expanded = context?.expanded === true;
-	const question = args.question || "...";
-	return new AdvisorQuestionHeader(
+	const question = extractAdvisorQuestion(args);
+	const header = new AdvisorQuestionHeader(
 		expanded ? question : normalizeCollapsedToolText(question),
 		theme,
 		expanded,
 	);
+	const badge = buildBackgroundBadge(args);
+	if (badge === undefined) {
+		return header;
+	}
+	const container = new Container();
+	container.addChild(header);
+	container.addChild(new Text(theme.fg("muted", badge), 0, 0));
+	return container;
 }
 
 /** Renders advisor output as compact advice by default and full Markdown when Pi expands tool output. */
 export function renderConsultAdvisorResult(
 	result: AgentToolResult<unknown>,
-	options: { readonly expanded?: boolean },
+	options: { readonly expanded?: boolean; readonly isPartial?: boolean },
 	theme: Theme,
-	context: { readonly isError?: boolean },
+	context: {
+		readonly isError?: boolean;
+	} = {},
 ): Component {
 	const advice = getResultText(result) || "(no advice)";
 	const label = context.isError === true ? "Error" : "Advice";
@@ -116,6 +126,38 @@ export function renderConsultAdvisorResult(
 	);
 	container.addChild(new Markdown(advice, 0, 0, getMarkdownTheme()));
 	return container;
+}
+
+function extractAdvisorQuestion(args: unknown): string {
+	if (!isRecord(args)) {
+		return "...";
+	}
+	const question = args["question"];
+	return typeof question === "string" && question.length > 0 ? question : "...";
+}
+
+function buildBackgroundBadge(args: unknown): string | undefined {
+	if (!isRecord(args)) {
+		return undefined;
+	}
+	const explicitBackground = args["background"] === true;
+	const waitSeconds = args["wait_seconds"];
+	const hasValidWait =
+		typeof waitSeconds === "number" &&
+		Number.isFinite(waitSeconds) &&
+		waitSeconds >= 0;
+
+	if (explicitBackground || (hasValidWait && waitSeconds === 0)) {
+		return " [background]";
+	}
+	if (hasValidWait) {
+		return ` (wait ${waitSeconds}s)`;
+	}
+	return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Formats the currently configured keys for expanding collapsed tool results. */
@@ -180,8 +222,14 @@ function formatLineWord(lineCount: number): string {
 }
 
 /** Joins all text parts from a tool result for advisor rendering. */
-function getResultText(result: AgentToolResult<unknown>): string | undefined {
-	const text = result.content
+function getResultText(
+	result: AgentToolResult<unknown> | undefined,
+): string | undefined {
+	const content = result?.content;
+	if (!Array.isArray(content)) {
+		return undefined;
+	}
+	const text = content
 		.filter((part) => part.type === "text")
 		.map((part) => part.text)
 		.join("\n")

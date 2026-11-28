@@ -969,6 +969,191 @@ describe("SessionStore", () => {
 			rmSync(directory, { recursive: true, force: true });
 		}
 	});
+
+	test("marks live appendHistory with live: true while reconcileActive omits it", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "subagents-live-flag-"));
+		try {
+			const manager = createPersistedSession(directory);
+			const owner: OwnerIdentity = {
+				ownerPiSessionId: manager.getSessionId(),
+				ownerSessionFile: join(directory, "owner.jsonl"),
+			};
+			const store = new SessionStore();
+			const calls: Array<{
+				readonly feedbackId: string;
+				readonly options: unknown;
+			}> = [];
+			const writer: ActiveOwnerSessionWriter = {
+				owner,
+				sessionManager: manager,
+				appendJournal: (record) => {
+					manager.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, record);
+				},
+				appendHistory: (feedback, options?: unknown) => {
+					calls.push({ feedbackId: feedback.feedbackId, options });
+				},
+			};
+			store.registerActive(writer);
+
+			const liveFeedback = {
+				feedbackId: "fb-live",
+				invocationId: "inv-live",
+				sessionKey: {
+					ownerPiSessionId: owner.ownerPiSessionId,
+					ownerLocalSessionId: 1,
+				},
+				status: "success" as const,
+				output: "ok",
+				presentation: {
+					agentId: "SubAgentCoder",
+					taskName: "Live feedback",
+					invocationMetadata: INVOCATION_METADATA,
+				},
+			};
+			await store.appendHistory(owner, liveFeedback);
+
+			manager.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+				kind: "session-accepted",
+				session: {
+					key: {
+						ownerPiSessionId: owner.ownerPiSessionId,
+						ownerLocalSessionId: 2,
+					},
+					childPiSessionId: "child-2",
+					childSessionDir: join(directory, "child-2"),
+					childSessionFile: join(directory, "child-2.jsonl"),
+					agentId: "SubAgentCoder",
+					taskName: "Historical feedback",
+					creationOrder: 2,
+					invocationId: "inv-hist",
+					runtimeLeaseId: "lease-hist",
+					invocationMetadata: INVOCATION_METADATA,
+					state: "terminal-success",
+				},
+			});
+			manager.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+				kind: "terminal",
+				sessionKey: {
+					ownerPiSessionId: owner.ownerPiSessionId,
+					ownerLocalSessionId: 2,
+				},
+				invocationId: "inv-hist",
+				state: "terminal-success",
+				disposition: "pending",
+				feedback: {
+					feedbackId: "fb-hist",
+					invocationId: "inv-hist",
+					sessionKey: {
+						ownerPiSessionId: owner.ownerPiSessionId,
+						ownerLocalSessionId: 2,
+					},
+					status: "success",
+					output: "hist",
+					presentation: {
+						agentId: "SubAgentCoder",
+						taskName: "Historical feedback",
+						invocationMetadata: INVOCATION_METADATA,
+					},
+				},
+			});
+			await store.reconcileActive(writer);
+
+			expect(calls).toEqual([
+				{ feedbackId: "fb-live", options: { live: true } },
+				{ feedbackId: "fb-hist", options: undefined },
+			]);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("recovers history-pending terminal feedback when reopening an active session via reconstructActive", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "subagents-reopen-pending-"));
+		try {
+			const manager = createPersistedSession(directory);
+			const owner: OwnerIdentity = {
+				ownerPiSessionId: manager.getSessionId(),
+				ownerSessionFile: join(directory, "owner.jsonl"),
+			};
+			const calls: Array<{
+				readonly feedbackId: string;
+				readonly options: unknown;
+			}> = [];
+			manager.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+				kind: "session-accepted",
+				session: {
+					key: {
+						ownerPiSessionId: owner.ownerPiSessionId,
+						ownerLocalSessionId: 1,
+					},
+					childPiSessionId: "child-1",
+					childSessionDir: join(directory, "child-1"),
+					childSessionFile: join(directory, "child-1.jsonl"),
+					agentId: "SubAgentCoder",
+					taskName: "Queued feedback before restart",
+					creationOrder: 1,
+					invocationId: "inv-pending",
+					runtimeLeaseId: "lease-pending",
+					invocationMetadata: INVOCATION_METADATA,
+					state: "terminal-success",
+				},
+			});
+			manager.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+				kind: "terminal",
+				sessionKey: {
+					ownerPiSessionId: owner.ownerPiSessionId,
+					ownerLocalSessionId: 1,
+				},
+				invocationId: "inv-pending",
+				state: "terminal-success",
+				disposition: "pending",
+				feedback: {
+					feedbackId: "fb-queued-before-exit",
+					invocationId: "inv-pending",
+					sessionKey: {
+						ownerPiSessionId: owner.ownerPiSessionId,
+						ownerLocalSessionId: 1,
+					},
+					status: "success",
+					output: "final child result",
+					presentation: {
+						agentId: "SubAgentCoder",
+						taskName: "Queued feedback before restart",
+						invocationMetadata: INVOCATION_METADATA,
+					},
+				},
+			});
+			manager.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, {
+				kind: "history-pending",
+				feedbackId: "fb-queued-before-exit",
+				invocationId: "inv-pending",
+				sessionKey: {
+					ownerPiSessionId: owner.ownerPiSessionId,
+					ownerLocalSessionId: 1,
+				},
+			});
+
+			const store = new SessionStore();
+			const writer: ActiveOwnerSessionWriter = {
+				owner,
+				sessionManager: manager,
+				appendJournal: (record) => {
+					manager.appendCustomEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, record);
+				},
+				appendHistory: (feedback, options?: unknown) => {
+					calls.push({ feedbackId: feedback.feedbackId, options });
+				},
+			};
+			store.registerActive(writer);
+			await store.reconstructActive(writer);
+
+			expect(calls).toEqual([
+				{ feedbackId: "fb-queued-before-exit", options: undefined },
+			]);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
 });
 
 /** Reads the last durable terminal disposition from public branch entries. */

@@ -128,8 +128,10 @@ function createExtensionApiFake(thinkingLevel = "high"): ExtensionApiFake {
 			on(): () => void {
 				return () => {};
 			},
-			emit(_channel: string, payload: { readonly source?: unknown }): void {
-				usageEventSources.push(payload.source);
+			emit(_channel: string, payload?: { readonly source?: unknown }): void {
+				if (payload?.source !== undefined) {
+					usageEventSources.push(payload.source);
+				}
 			},
 		},
 		on(eventName: string, handler: unknown): void {

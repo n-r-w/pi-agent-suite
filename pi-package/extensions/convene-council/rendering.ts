@@ -158,18 +158,30 @@ function renderWrappedCouncilQuestion(options: {
 
 /** Renders the visible header for a convene_council tool call. */
 export function renderConveneCouncilCall(
-	args: { readonly question?: string },
+	args: unknown,
 	theme: Theme,
-	context: CouncilRenderContext = {},
+	context: CouncilRenderContext | undefined = {},
 ): Component {
-	const expanded = context.expanded === true;
-	const question = args.question || "...";
+	const expanded = context?.expanded === true;
+	const question = extractCouncilQuestion(args);
 	const displayedQuestion = expanded
 		? question
 		: normalizeCollapsedToolText(question);
-	const details = context.state?.headerDetails;
+	const details = context?.state?.headerDetails;
+	const badge = buildBackgroundBadge(args);
 	if (details === undefined) {
-		return new CouncilQuestionHeader(displayedQuestion, theme, expanded);
+		const header = new CouncilQuestionHeader(
+			displayedQuestion,
+			theme,
+			expanded,
+		);
+		if (badge === undefined) {
+			return header;
+		}
+		const container = new Container();
+		container.addChild(header);
+		container.addChild(new Text(theme.fg("muted", badge), 0, 0));
+		return container;
 	}
 
 	const container = new Container();
@@ -180,17 +192,20 @@ export function renderConveneCouncilCall(
 	container.addChild(
 		new FixedLines([formatParticipantRuntimeLine(details)], theme),
 	);
+	if (badge !== undefined) {
+		container.addChild(new Text(theme.fg("muted", badge), 0, 0));
+	}
 	return container;
 }
 
 /** Renders council output as live progress when details are partial and final answer otherwise. */
 export function renderConveneCouncilResult(
 	result: AgentToolResult<unknown>,
-	options: { readonly expanded?: boolean },
+	options: { readonly expanded?: boolean; readonly isPartial?: boolean },
 	theme: Theme,
-	context: CouncilRenderContext,
+	context: CouncilRenderContext | undefined = {},
 ): Component {
-	const details = isCouncilRunDetails(result.details)
+	const details = isCouncilRunDetails(result?.details)
 		? result.details
 		: undefined;
 	if (details !== undefined) {
@@ -225,6 +240,38 @@ export function renderConveneCouncilResult(
 	);
 	container.addChild(new Markdown(answer, 0, 0, getMarkdownTheme()));
 	return container;
+}
+
+function extractCouncilQuestion(args: unknown): string {
+	if (!isRecord(args)) {
+		return "...";
+	}
+	const question = args["question"];
+	return typeof question === "string" && question.length > 0 ? question : "...";
+}
+
+function buildBackgroundBadge(args: unknown): string | undefined {
+	if (!isRecord(args)) {
+		return undefined;
+	}
+	const explicitBackground = args["background"] === true;
+	const waitSeconds = args["wait_seconds"];
+	const hasValidWait =
+		typeof waitSeconds === "number" &&
+		Number.isFinite(waitSeconds) &&
+		waitSeconds >= 0;
+
+	if (explicitBackground || (hasValidWait && waitSeconds === 0)) {
+		return " [background]";
+	}
+	if (hasValidWait) {
+		return ` (wait ${waitSeconds}s)`;
+	}
+	return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Stores the latest progress details for the next call-header render. */
@@ -877,8 +924,14 @@ function renderFixedLine(
 }
 
 /** Joins all text parts from a tool result for council rendering. */
-function getResultText(result: AgentToolResult<unknown>): string | undefined {
-	const text = result.content
+function getResultText(
+	result: AgentToolResult<unknown> | undefined,
+): string | undefined {
+	const content = result?.content;
+	if (!Array.isArray(content)) {
+		return undefined;
+	}
+	const text = content
 		.filter((part) => part.type === "text")
 		.map((part) => part.text)
 		.join("\n")

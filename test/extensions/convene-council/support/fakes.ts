@@ -136,6 +136,7 @@ export function createContext(
 	}> = [];
 	return {
 		cwd: "/tmp/project",
+		hasUI: true,
 		notifications,
 		model: models[0],
 		modelRegistry: createModelRegistry(models, options.authResult),

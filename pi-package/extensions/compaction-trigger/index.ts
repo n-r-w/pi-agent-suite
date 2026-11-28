@@ -4,9 +4,11 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { flushBufferedAsyncCallbacks } from "../../shared/background-tasks/completion-gate";
 import {
 	COMPACTION_TRIGGER_CONTINUATION_TYPE,
 	COMPACTION_TRIGGER_INTERRUPTION_TYPE,
+	registerCompactionInterruptionStatus,
 } from "../../shared/compaction-trigger-protocol";
 import { getProjectionAwareContextUsage } from "../../shared/context-projection";
 import { readNativeCompactionSettings } from "../../shared/native-compaction-settings";
@@ -189,14 +191,22 @@ function handleAgentSettled(
 				if (lifecycle.state !== "compacting") {
 					return;
 				}
-				lifecycle.state = "failed";
-				reportFailure(pi);
+				failInterruptedRun(pi, lifecycle);
 			},
 		});
 	} catch {
-		lifecycle.state = "failed";
-		reportFailure(pi);
+		failInterruptedRun(pi, lifecycle);
 	}
+}
+
+/** Persists completed work without starting a new request after compaction fails. */
+function failInterruptedRun(
+	pi: ExtensionAPI,
+	lifecycle: TriggerLifecycle,
+): void {
+	lifecycle.state = "failed";
+	reportFailure(pi);
+	flushBufferedAsyncCallbacks(pi, false);
 }
 
 /** Registers threshold detection, deferred compaction, and one-shot continuation. */
@@ -221,6 +231,13 @@ export default function compactionTrigger(pi: ExtensionAPI): void {
 		state: "idle",
 		config: configResult.config,
 	};
+	registerCompactionInterruptionStatus(
+		pi,
+		() =>
+			lifecycle.state === "interrupting" ||
+			lifecycle.state === "compacted" ||
+			lifecycle.state === "compacting",
+	);
 
 	pi.on("session_start", () => {
 		// Session replacement clears terminal state but never rewinds active compaction work.
