@@ -58,6 +58,7 @@ describe("background-tasks config", () => {
 			waitTimeoutSeconds: 30,
 			deliverAs: "steer",
 			shortcut: "ctrl+b",
+			shortcutHintDelaySeconds: 5,
 			abortOnEscape: true,
 			tools: {},
 		});
@@ -70,6 +71,7 @@ describe("background-tasks config", () => {
 				waitTimeoutSeconds: 0,
 				deliverAs: "steer",
 				shortcut: "ctrl+g",
+				shortcutHintDelaySeconds: 1.5,
 				abortOnEscape: false,
 				tools: {
 					bash: { waitTimeoutSeconds: 5 },
@@ -86,6 +88,7 @@ describe("background-tasks config", () => {
 			waitTimeoutSeconds: 0,
 			deliverAs: "steer" as const,
 			shortcut: "ctrl+g" as const,
+			shortcutHintDelaySeconds: 1.5,
 			abortOnEscape: false,
 			tools: {
 				bash: { waitTimeoutSeconds: 5 },
@@ -169,6 +172,10 @@ describe("background-tasks config", () => {
 			{ waitTimeoutSeconds: Number.POSITIVE_INFINITY },
 			{ waitTimeoutSeconds: MAX_WAIT_TIMEOUT_SECONDS + 1 },
 			{ waitTimeoutSeconds: "30" },
+			{ shortcutHintDelaySeconds: -1 },
+			{ shortcutHintDelaySeconds: Number.POSITIVE_INFINITY },
+			{ shortcutHintDelaySeconds: MAX_WAIT_TIMEOUT_SECONDS + 1 },
+			{ shortcutHintDelaySeconds: "5" },
 			{ deliverAs: "immediate" },
 			{ deliverAs: 42 },
 			{ shortcut: "" },
@@ -213,6 +220,7 @@ describe("background-tasks config", () => {
 				waitTimeoutSeconds: 0.5,
 				deliverAs: "nextTurn",
 				shortcut: "ctrl+b",
+				shortcutHintDelaySeconds: 5,
 				abortOnEscape: true,
 				tools: {},
 			},

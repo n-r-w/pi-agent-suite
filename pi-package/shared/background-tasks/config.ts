@@ -29,12 +29,15 @@ export const MAX_WAIT_TIMEOUT_SECONDS = Math.floor(
 );
 
 const DEFAULT_SHORTCUT: KeyId = "ctrl+b";
+/** Default time in seconds before a foreground task shows the shortcut hint. */
+const DEFAULT_SHORTCUT_HINT_DELAY_SECONDS = 5;
 const ALLOWED_DELIVER_AS = new Set<string>(["followUp", "steer", "nextTurn"]);
 const ROOT_CONFIG_KEYS = new Set([
 	"enabled",
 	"waitTimeoutSeconds",
 	"deliverAs",
 	"shortcut",
+	"shortcutHintDelaySeconds",
 	"abortOnEscape",
 	"tools",
 ]);
@@ -46,6 +49,7 @@ export const DEFAULT_BACKGROUND_TASKS_CONFIG: BackgroundTasksConfig = {
 	waitTimeoutSeconds: DEFAULT_WAIT_TIMEOUT_SECONDS,
 	deliverAs: "steer",
 	shortcut: DEFAULT_SHORTCUT,
+	shortcutHintDelaySeconds: DEFAULT_SHORTCUT_HINT_DELAY_SECONDS,
 	abortOnEscape: true,
 	tools: {},
 };
@@ -139,7 +143,7 @@ function parseRootScalars(value: Record<string, unknown>):
 	if (typeof abortOnEscape !== "boolean") {
 		return abortOnEscape;
 	}
-	const waitTimeoutSeconds = parseOptionalWaitTimeout(
+	const waitTimeoutSeconds = parseOptionalTimerSeconds(
 		value["waitTimeoutSeconds"],
 		"waitTimeoutSeconds",
 		DEFAULT_WAIT_TIMEOUT_SECONDS,
@@ -155,6 +159,14 @@ function parseRootScalars(value: Record<string, unknown>):
 	if (typeof shortcut !== "string") {
 		return shortcut;
 	}
+	const shortcutHintDelaySeconds = parseOptionalTimerSeconds(
+		value["shortcutHintDelaySeconds"],
+		"shortcutHintDelaySeconds",
+		DEFAULT_SHORTCUT_HINT_DELAY_SECONDS,
+	);
+	if (typeof shortcutHintDelaySeconds !== "number") {
+		return shortcutHintDelaySeconds;
+	}
 	return {
 		kind: "valid",
 		scalars: {
@@ -162,6 +174,7 @@ function parseRootScalars(value: Record<string, unknown>):
 			waitTimeoutSeconds,
 			deliverAs,
 			shortcut,
+			shortcutHintDelaySeconds,
 			abortOnEscape,
 		},
 	};
@@ -181,7 +194,8 @@ function parseOptionalBoolean(
 	return raw;
 }
 
-function parseOptionalWaitTimeout(
+/** Parses an optional duration in seconds that fits in a timer. */
+function parseOptionalTimerSeconds(
 	raw: unknown,
 	fieldName: string,
 	fallback: number,
@@ -356,7 +370,7 @@ function parseToolEntry(
 	const waitTimeoutSeconds =
 		raw["waitTimeoutSeconds"] === undefined
 			? undefined
-			: parseOptionalWaitTimeout(
+			: parseOptionalTimerSeconds(
 					raw["waitTimeoutSeconds"],
 					`tools.${toolName}.waitTimeoutSeconds`,
 					DEFAULT_WAIT_TIMEOUT_SECONDS,

@@ -9,6 +9,7 @@ import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition.ts";
 import {
 	DEFAULT_BACKGROUND_TASKS_CONFIG,
+	MILLISECONDS_PER_SECOND,
 	readBackgroundTasksConfig,
 } from "../../shared/background-tasks/config.ts";
 import {
@@ -230,17 +231,43 @@ function attachSessionUiBindings(
 		key: BACKGROUND_STATUS_ROW_KEY,
 		order: BACKGROUND_STATUS_ROW_ORDER,
 	});
+	const { shortcut, shortcutHintDelaySeconds } = activeCoordinator.getConfig();
+	const shortcutLabel = formatShortcutLabel(shortcut);
+	const hintDelayMs = Math.ceil(
+		shortcutHintDelaySeconds * MILLISECONDS_PER_SECOND,
+	);
+	let hintTimer: ReturnType<typeof setTimeout> | undefined;
 	const publishStatus = (snapshot: BackgroundCoordinatorSnapshot): void => {
-		if (state.statusRowHandle === undefined) {
-			return;
+		clearTimeout(hintTimer);
+		hintTimer = undefined;
+		let oldestForegroundStart = Infinity;
+		for (const task of snapshot.tasks) {
+			if (task.phase === "foreground") {
+				oldestForegroundStart = Math.min(oldestForegroundStart, task.startedAt);
+			}
 		}
-		const shortcutLabel = formatShortcutLabel(
-			activeCoordinator.getConfig().shortcut,
+		const foregroundAge = Math.max(0, Date.now() - oldestForegroundStart);
+		const showHint =
+			snapshot.foregroundCount > 0 && foregroundAge >= hintDelayMs;
+		state.statusRowHandle?.set(
+			buildStatusRowRenderer(
+				snapshot.backgroundCount,
+				showHint ? shortcutLabel : undefined,
+			),
 		);
-		state.statusRowHandle.set(buildStatusRowRenderer(snapshot, shortcutLabel));
+		if (snapshot.foregroundCount > 0 && !showHint) {
+			hintTimer = setTimeout(
+				() => publishStatus(activeCoordinator.getSnapshot()),
+				hintDelayMs - foregroundAge,
+			);
+		}
 	};
 	publishStatus(activeCoordinator.getSnapshot());
-	state.coordinatorUnsubscribe = activeCoordinator.subscribe(publishStatus);
+	const unsubscribe = activeCoordinator.subscribe(publishStatus);
+	state.coordinatorUnsubscribe = () => {
+		unsubscribe();
+		clearTimeout(hintTimer);
+	};
 
 	if (typeof ctx.ui.onTerminalInput === "function") {
 		state.terminalInputUnsubscribe = ctx.ui.onTerminalInput((data) => {
@@ -267,21 +294,22 @@ function disposeUiBindings(state: ExtensionRuntimeState): void {
 	state.statusRowHandle = undefined;
 }
 
+/** Renders the background count and the shortcut hint when either is visible. */
 function buildStatusRowRenderer(
-	snapshot: BackgroundCoordinatorSnapshot,
-	shortcutLabel: string,
+	backgroundCount: number,
+	shortcutLabel: string | undefined,
 ): ((theme: Theme, width: number) => string) | undefined {
-	if (snapshot.backgroundCount === 0 && snapshot.foregroundCount === 0) {
+	if (backgroundCount === 0 && shortcutLabel === undefined) {
 		return undefined;
 	}
 	return (theme) => {
 		const parts: string[] = [];
-		if (snapshot.backgroundCount > 0) {
+		if (backgroundCount > 0) {
 			parts.push(
-				`${theme.fg("dim", "Background: ")}${theme.fg("accent", RUNNING_ICON)}${theme.fg("dim", ` ${snapshot.backgroundCount} running`)}`,
+				`${theme.fg("dim", "Background: ")}${theme.fg("accent", RUNNING_ICON)}${theme.fg("dim", ` ${backgroundCount} running`)}`,
 			);
 		}
-		if (snapshot.foregroundCount > 0) {
+		if (shortcutLabel !== undefined) {
 			parts.push(theme.fg("dim", `Press ${shortcutLabel} for background`));
 		}
 		return parts.join(theme.fg("dim", " · "));

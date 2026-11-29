@@ -31,7 +31,7 @@ Custom `pi.dev` extensions: `pi-package/extensions/*`
 7. `README.md` files should be concise. All details in `docs/extensions/*`.
 
 ## Changelog
-1. Record user-visible changes and required user actions in English in `pi-package/CHANGELOG.md` under `## [Unreleased]`. `## [Unreleased]` describes the changes of the branch against the last released version. A fix of a defect that no released version has gets no entry of its own.
+1. Record user-visible changes and required user actions in English in `pi-package/CHANGELOG.md` under `## [Unreleased]`. `## [Unreleased]` briefly describes the changes of the branch against the last released version. A fix of a defect that no released version has gets no entry of its own.
 2. Before an approved release, move these entries to `## [<target version>] - YYYY-MM-DD`. Keep an empty `Unreleased` section and preserve published entries.
 
 ## Testing rules

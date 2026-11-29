@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -461,7 +461,11 @@ describe("background-tools extension", () => {
 	});
 
 	test("supports configured custom shortcut, combined foreground+background status row, session_compact_failed, and session_start re-acquisition", async () => {
-		writeSuiteConfig({ shortcut: "ctrl+g", waitTimeoutSeconds: 0 });
+		writeSuiteConfig({
+			shortcut: "ctrl+g",
+			shortcutHintDelaySeconds: 0,
+			waitTimeoutSeconds: 0,
+		});
 		const pendingResolvers: Array<(res: { exitCode: number | null }) => void> =
 			[];
 		const fakeOps: BashOperations = {
@@ -560,6 +564,60 @@ describe("background-tools extension", () => {
 		expect(getBackgroundTaskCoordinator(host.pi)).toBeDefined();
 	});
 
+	test.each([
+		{ delaySeconds: undefined, delayMs: 5_000 },
+		{ delaySeconds: 1.5, delayMs: 1_500 },
+	])("delays the shortcut hint for each active foreground task ($delayMs ms)", async ({
+		delaySeconds,
+		delayMs,
+	}) => {
+		if (delaySeconds !== undefined) {
+			writeSuiteConfig({ shortcutHintDelaySeconds: delaySeconds });
+		}
+		const host = createFakeExtensionHost();
+		backgroundTools(host.pi, { env: {} });
+		await host.emitLifecycle("session_start", { type: "session_start" });
+		const coordinator = getBackgroundTaskCoordinator(host.pi);
+		if (coordinator === undefined) {
+			throw new Error("background task coordinator missing");
+		}
+		const startTask = (toolCallId: string) =>
+			coordinator.registerForegroundTask({
+				toolCallId,
+				toolName: "bash",
+				label: toolCallId,
+				abortController: new AbortController(),
+				onBackgroundRequested: () => {},
+			});
+		const status = () =>
+			renderLatestStatusWidget(host.widgetUpdates)?.join("\n");
+		jest.useFakeTimers({ now: 0 });
+		try {
+			const short = startTask("short");
+			short.completeForeground();
+			jest.advanceTimersByTime(delayMs);
+			expect(status()).toBeUndefined();
+
+			const first = startTask("first");
+			jest.advanceTimersByTime(delayMs - 1);
+			startTask("second");
+			expect(status()).toBeUndefined();
+			jest.advanceTimersByTime(1);
+			expect(status()).toContain("Press Ctrl+B for background");
+			first.completeForeground();
+			expect(status()).toBeUndefined();
+			jest.advanceTimersByTime(delayMs - 1);
+			expect(status()).toContain("Press Ctrl+B for background");
+
+			await host.emitLifecycle("session_shutdown", {
+				type: "session_shutdown",
+			});
+			expect(status()).toBeUndefined();
+		} finally {
+			jest.useRealTimers();
+		}
+	});
+
 	test("handles Ctrl+B manual backgrounding, ui_prompt gating, Kitty key release, status row, and callback delivery", async () => {
 		let finishExec: ((result: { exitCode: number | null }) => void) | undefined;
 		let observedSignal: AbortSignal | undefined;
@@ -596,9 +654,8 @@ describe("background-tools extension", () => {
 		// Wait one microtask for registerForegroundTask + onData.
 		await Promise.resolve();
 
-		// Status row shows "Press Ctrl+B for background" while foreground task runs.
-		const fgStatusLines = renderLatestStatusWidget(host.widgetUpdates);
-		expect(fgStatusLines?.join("\n")).toContain("Press Ctrl+B for background");
+		// The shortcut works before the status hint appears.
+		expect(renderLatestStatusWidget(host.widgetUpdates)).toBeUndefined();
 
 		// Kitty key release is ignored.
 		expect(host.emitTerminalInput("\x1b[98;5:3u")).toBeUndefined();

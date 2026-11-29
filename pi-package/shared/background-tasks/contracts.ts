@@ -71,6 +71,7 @@ export interface BackgroundTasksConfig {
 	readonly waitTimeoutSeconds: number;
 	readonly deliverAs: BackgroundDeliverAs;
 	readonly shortcut: KeyId;
+	readonly shortcutHintDelaySeconds: number;
 	readonly abortOnEscape: boolean;
 	readonly tools: Readonly<Record<string, BackgroundToolConfig>>;
 }

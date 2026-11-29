@@ -11,7 +11,7 @@ Allow long-running tools in `pi-agent-suite` to run in the background (explicitl
 
 ## Affected Scenarios
 - A shell command (`bash`), advisor call, council discussion, vision analysis, MCP tool call, or `subagent_query` takes longer than the foreground wait threshold or is launched with `background: true`.
-- The user presses `Ctrl+B` while a foreground backgroundable tool (or `subagent_wait`) is running, seeing `Press Ctrl+B for background` in the status panel.
+- The user presses `Ctrl+B` while a foreground backgroundable tool (or `subagent_wait`) is running. The status panel shows `Press Ctrl+B for background` after the configured delay.
 - The user sends new prompts to the main orchestrator while one or more background tasks or subagents are still executing.
 - A background operation completes successfully, returns an error, or is aborted while the main session is idle, streaming, compacting, or shutting down.
 - A direct child subagent finishes in a live root session while `subagent_wait` is not waiting on it (or after `subagent_wait` was detached).
@@ -38,7 +38,7 @@ Allow long-running tools in `pi-agent-suite` to run in the background (explicitl
   - Goal achievement: Full.
   - Feasibility: Confirmed (`pi-package/shared/background-tasks/coordinator.ts`, `runner.ts`, `contracts.ts`).
   - Example: `mcp-wrapper` (registered after `background-tools` in `pi-package/package.json`, and resilient across Jiti-isolated extension load orders) resolves `getBackgroundTaskCoordinator(pi)` lazily at execute, render, and shutdown time via `pi-agent-suite:background-tasks:request`.
-- [X] FRQ-02: Support three foreground-to-background transition modes on `bash`, `subagent_query`, `convene_council`, `consult_advisor`, `describe_image`, and generated MCP tools: immediate launch (`background: true` or `wait_seconds: 0`), automatic wait-threshold transition (default `30s`, configurable globally, per tool, or via `wait_seconds`), and manual TUI backgrounding via `Ctrl+B` (surfacing `Press <Shortcut> for background` in the status panel row for all active foreground tasks, plus `[background]`/`(wait <N>s)` call badges on `bash`, `convene_council`, `consult_advisor`, `describe_image`, and generated MCP tools).
+- [X] FRQ-02: Support three foreground-to-background transition modes on `bash`, `subagent_query`, `convene_council`, `consult_advisor`, `describe_image`, and generated MCP tools: immediate launch (`background: true` or `wait_seconds: 0`), automatic wait-threshold transition (default `30s`, configurable globally, per tool, or via `wait_seconds`), and manual TUI backgrounding via `Ctrl+B` (surfacing `Press <Shortcut> for background` in the status panel row once at least one active foreground task reaches the configurable hint delay of 5 seconds by default, plus `[background]`/`(wait <N>s)` call badges on `bash`, `convene_council`, `consult_advisor`, `describe_image`, and generated MCP tools).
   - Origin: requirement R1 and user follow-up #1.
   - Goal: let agents and users avoid blocking turns on slow operations without losing partial output or breaking idle `Ctrl+B` cursor movement.
   - Goal achievement: Full.
@@ -76,7 +76,7 @@ Allow long-running tools in `pi-agent-suite` to run in the background (explicitl
   - Example: running `background_tasks({ action: "stop", task_id: "bg-1" })`, selecting a task in `/tasks`, or pressing `Ctrl+X` on a running subagent stops the target work immediately.
 
 ### Non-Functional Requirements
-- [X] NRQ-01: Configuration at `~/.pi/agent/agent-suite/background-tools/config.json` (respecting `PI_AGENT_SUITE_DIR`) validates strictly and fails closed on invalid JSON, unknown keys, or out-of-range values with a UI warning (`[background-tools] ...`), while missing config enables safe defaults (`enabled: true`, `waitTimeoutSeconds: 30`, `deliverAs: "steer"`, `shortcut: "ctrl+b"`, `abortOnEscape: true`, `tools: {}`).
+- [X] NRQ-01: Configuration at `~/.pi/agent/agent-suite/background-tools/config.json` (respecting `PI_AGENT_SUITE_DIR`) validates strictly and fails closed on invalid JSON, unknown keys, or out-of-range values with a UI warning (`[background-tools] ...`), while missing config enables safe defaults (`enabled: true`, `waitTimeoutSeconds: 30`, `deliverAs: "steer"`, `shortcut: "ctrl+b"`, `shortcutHintDelaySeconds: 5`, `abortOnEscape: true`, `tools: {}`).
   - Origin: project configuration safety conventions.
   - Goal: prevent silent misconfiguration and keep interactive keybindings safe.
   - Goal achievement: Full.
@@ -107,7 +107,7 @@ Allow long-running tools in `pi-agent-suite` to run in the background (explicitl
   - Requirements: FRQ-02, FRQ-04
   - Level: external
   - Area: `ctx.ui.onTerminalInput`, `session-status-panel`, `background-tools`, `run-subagent`
-  - Flow: while a foreground backgroundable tool or `subagent_wait` is running (and no `ui_prompt` modal is open), the status panel shows `Press Ctrl+B for background`; pressing `Ctrl+B` backgrounds all active foreground tools/waits and consumes the keypress; when idle, `Ctrl+B` falls through to Pi's `cursorLeft`.
+  - Flow: the status panel shows `Press Ctrl+B for background` once an active foreground tool or `subagent_wait` reaches the configured delay. When no `ui_prompt` modal is open, pressing `Ctrl+B` backgrounds all active foreground tools and waits and consumes the keypress, even before the hint appears. When idle, `Ctrl+B` falls through to Pi's `cursorLeft`.
 - SCN-04: User messaging during background execution
   - Requirements: FRQ-02, FRQ-03
   - Level: external

@@ -29,6 +29,7 @@ If the config file is missing, the extension is enabled with its defaults.
   "waitTimeoutSeconds": 30,
   "deliverAs": "steer",
   "shortcut": "ctrl+b",
+  "shortcutHintDelaySeconds": 5,
   "abortOnEscape": true,
   "tools": {
     "bash": {
@@ -50,6 +51,7 @@ If the config file is missing, the extension is enabled with its defaults.
 | `waitTimeoutSeconds` | No | Finite number from `0` to `2147483` | `30` | Default foreground wait threshold in seconds before automatically moving a running tool to the background. `0` disables automatic timeout transition while keeping `background: true`, `wait_seconds`, and `Ctrl+B` active. |
 | `deliverAs` | No | `"followUp"`, `"steer"`, or `"nextTurn"` | `"steer"` | `steer` delivers the result before the next model request without interrupting a request in progress. `followUp` waits until the current work would otherwise end. `nextTurn` waits for the next prompt. This setting also applies to live root subagent feedback. |
 | `shortcut` | No | Valid Pi `KeyId` string | `"ctrl+b"` | Interactive TUI shortcut used to move active foreground backgroundable tools to the background (validated against Pi's modifier and key grammar). |
+| `shortcutHintDelaySeconds` | No | Finite number from `0` to `2147483` | `5` | Time a task must spend in the foreground before the shortcut hint appears. Set to `0` to show the hint immediately. The shortcut works before the hint appears. |
 | `abortOnEscape` | No | Boolean | `true` | Aborts running background tasks and suppresses their pending callbacks when the agent run ends via `Escape` / abort. |
 | `tools` | No | Object keyed by non-empty tool name | `{}` | Per-tool overrides. |
 | `tools.<toolName>.enabled` | No | Boolean | Inherited from `enabled` | Enables or disables backgrounding for a specific tool (effective state requires both top-level `enabled` and the tool override to be `true`). |
@@ -80,15 +82,15 @@ For `bash`:
 
 ## Compact session status panel
 
-In interactive TUI mode, the extension registers a `background-tasks` row (`order: 20`) in the shared session status panel above Pi's editor whenever at least one foreground backgroundable task or running background task exists:
+In interactive TUI mode, the shared session status panel above Pi's editor shows the background task count and, once a foreground task reaches the configured delay, the shortcut hint:
 
 ```text
 Background: ⧗ 1 running · Press Ctrl+B for background
 ```
 
-- When only running background tasks exist, only `Background: ⧗ <N> running` is shown.
-- When only foreground backgroundable tasks are active, only `Press <Shortcut> for background` is shown.
-- When both counts reach `0`, the row hides automatically.
+- The background count appears immediately when a task starts running in the background.
+- The shortcut hint appears only while at least one active foreground task has reached `shortcutHintDelaySeconds`.
+- The row hides when there is neither a background count nor a shortcut hint to show.
 
 RPC and print modes do not construct or publish the status panel row.
 
