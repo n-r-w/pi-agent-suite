@@ -1,4 +1,4 @@
-Start subagent in new session. Tool returns numeric session ID after subagent accepts prompt. Subagent works in background, so you can do other work or finish your turn meanwhile. When subagent completes its work, its completion feedback is delivered according to the session's delivery setting (resuming your turn automatically by default, or with the next prompt when configured for `nextTurn`).
+Start subagent in new session. Tool returns numeric session ID after subagent accepts prompt. Subagent works in background, so you can do other independent work meanwhile. When you have no such work left and further steps wait for the subagent's result, finish your turn without checking its readiness: its completion feedback is delivered according to the session's delivery setting (resuming your turn automatically by default, or with the next prompt when configured for `nextTurn`).
 
 <usage>
 1. Read skills for your own actions yourself. Do not read or retell instructions and templates needed only by a subagent.
