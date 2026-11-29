@@ -31,8 +31,10 @@ Custom `pi.dev` extensions: `pi-package/extensions/*`
 7. `README.md` files should be concise. All details in `docs/extensions/*`.
 
 ## Changelog
-1. Record user-visible changes and required user actions in English in `pi-package/CHANGELOG.md` under `## [Unreleased]`. `## [Unreleased]` briefly describes the changes of the branch against the last released version. A fix of a defect that no released version has gets no entry of its own.
-2. Before an approved release, move these entries to `## [<target version>] - YYYY-MM-DD`. Keep an empty `Unreleased` section and preserve published entries.
+1. Write `## [Unreleased]` in English in `pi-package/CHANGELOG.md`. Compare the branch with the latest published package version, not with the previous commit. Summarize the net changes rather than listing commits. Fold fixes to unreleased work into the entry for that change.
+2. Include user-visible changes, required user actions, and meaningful internal changes, such as fixes to flaky tests. If a release contains only internal changes, say what improved and make clear that user-facing behavior did not change.
+3. Describe what changed and why it matters. Leave optional configuration keys, values, examples, and implementation details to the documentation. Include exact steps when users must act to upgrade or keep their setup working.
+4. Before an approved release, move these entries to `## [<target version>] - YYYY-MM-DD`. Keep an empty `Unreleased` section and preserve published entries.
 
 ## Testing rules
 1. Use RED-GREEN-REFACTOR for behavior changes:

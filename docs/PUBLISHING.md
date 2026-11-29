@@ -55,7 +55,7 @@ Restart running Pi processes after updating the global installation.
 
 ## Package changelog
 
-Maintain user-facing changes in `pi-package/CHANGELOG.md` under `## [Unreleased]` as part of each task. Describe the effect on users and any required configuration or migration steps.
+Maintain `## [Unreleased]` in `pi-package/CHANGELOG.md` as part of each task. Follow the [changelog rules in `AGENTS.md`](../AGENTS.md#changelog) to summarize the changes since the last published package version, including meaningful internal changes.
 
 Pi reads `CHANGELOG.md` from the installed package root. The package manifest includes it in `files`, so npm publishes it. Pi records the installed version on first discovery and shows newer version sections under "Extension Updates" on a later fresh interactive launch. Resumed sessions skip these notices. Users can condense them with Pi's `collapseChangelog` setting.
 

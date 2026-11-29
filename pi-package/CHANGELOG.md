@@ -1,10 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [2.23.1] - 2026-11-29
 
 ### Changed
 
-- The background shortcut hint appears after a task has run in the foreground for 5 seconds. Set `shortcutHintDelaySeconds` in the `background-tools` config to change the delay. `Ctrl+B` still works immediately.
+- The hint for moving a task to the background now appears after a configurable delay. `Ctrl+B` still works immediately.
+
+### Fixed
+
+- Stabilized tests for background execution in `vision`. The extension's behavior is unchanged.
 
 ## [2.23.0] - 2026-11-29
 
