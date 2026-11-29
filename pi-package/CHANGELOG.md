@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- The npm package now declares its MIT license and includes the full license text.
+
 ## [2.23.1] - 2026-11-29
 
 ### Changed

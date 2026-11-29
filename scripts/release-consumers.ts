@@ -69,6 +69,7 @@ function buildCandidate(scratch: string): string {
 			{ recursive: true },
 		);
 	}
+	cpSync(join(root, "LICENSE"), join(staging, "LICENSE"));
 	command("npm", ["pack", "--pack-destination", scratch], staging);
 	const archive = readdirSync(scratch).find((name) => name.endsWith(".tgz"));
 	if (!archive) {

@@ -51,12 +51,15 @@ jobs:
             exit 1
           fi
 
-      - name: Prepare package README
-        run: cp README.md pi-package/README.md
+      - name: Prepare package documents
+        run: cp README.md LICENSE pi-package/
 
       - name: Check npm package contents
         working-directory: pi-package
-        run: npm pack --dry-run
+        shell: bash
+        run: |
+          test "$(node -p 'require("./package.json").license')" = MIT
+          npm pack --dry-run --json | jq -e 'any(.[]; any(.files[]; .path == "LICENSE")) or error("LICENSE is missing from the npm package")'
 
       - name: Publish to npm
         working-directory: pi-package

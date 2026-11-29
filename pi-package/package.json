@@ -3,6 +3,7 @@
 	"version": "2.23.1",
 	"description": "Adds a configurable multi-agent layer to pi, with context management, Codex quota status, a custom footer, and more.",
 	"type": "module",
+	"license": "MIT",
 	"keywords": [
 		"pi-package",
 		"pi",

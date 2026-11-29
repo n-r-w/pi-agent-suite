@@ -128,7 +128,7 @@ This runs:
 - `make audit`, using the package's tracked npm lockfile
 - Both consumer installation checks, each using an actual npm archive and an isolated Pi package-loading check
 
-The publish workflow runs `bun run verify:ci` because the runtime integration test depends on local pi CLI behavior and is covered by `make release-check` before the release commit. Before checking and publishing the npm package, the workflow copies the root `README.md` into `pi-package/`.
+The publish workflow runs `bun run verify:ci` because the runtime integration test depends on local pi CLI behavior and is covered by `make release-check` before the release commit. Before checking and publishing the npm package, the workflow copies `README.md` and `LICENSE` from the repository root into `pi-package/`. It checks that the manifest declares MIT and that npm includes `LICENSE` in the archive.
 
 ## Consumer installation checks
 
@@ -206,11 +206,12 @@ The `repository.url` field in `pi-package/package.json` must match the GitHub re
 
 ### Package contents look wrong
 
-Run:
+From the repository root, stage the documents as the publish workflow does:
 
 ```bash
+cp README.md LICENSE pi-package/
 cd pi-package
 npm pack --dry-run
 ```
 
-The tarball must include `package.json`, `README.md`, `extensions/**`, and `shared/**`.
+The tarball must include `package.json`, `README.md`, `LICENSE`, `CHANGELOG.md`, `extensions/**`, and `shared/**`.
