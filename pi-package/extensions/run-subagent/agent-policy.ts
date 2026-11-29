@@ -25,6 +25,7 @@ import {
 	AVAILABLE_SUBAGENTS_PROMPT_OPENING_TAG,
 	SUBAGENT_TOOL_NAMES,
 } from "./contracts";
+import { renderDescriptionSections } from "./description-sections";
 import type { OwnerIdentity } from "./domain";
 import { readCurrentDepth } from "./entry-config";
 import { readSubagentAgentId, readSubagentToolPatterns } from "./environment";
@@ -169,7 +170,10 @@ export function publishPromptContribution(
 				selectedAgentId: readSubagentAgentId(),
 				depth: readProcessDepth(pi),
 				maxDepth,
-				extensionDescription,
+				extensionDescription: renderDescriptionSections(
+					extensionDescription,
+					shouldHideWaitTool?.() ?? false,
+				),
 			}),
 	});
 	composition.setRestrictiveToolFilter("subagent-depth", (toolNames) =>

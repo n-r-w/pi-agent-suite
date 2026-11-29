@@ -69,6 +69,7 @@ import {
 	SubagentWaitParameters,
 } from "./contracts";
 import { SubagentCoordinator } from "./coordinator";
+import { renderDescriptionSections } from "./description-sections";
 import type { JournalRecord, LogicalSession, OwnerIdentity } from "./domain";
 import { readPrompt } from "./entry-config";
 import subagents from "./index";
@@ -1922,8 +1923,14 @@ describe("subagents entry", () => {
 		writeFileSync(promptFiles.steerDescriptionPromptFile, " custom steer ");
 		writeFileSync(promptFiles.waitDescriptionPromptFile, " custom wait ");
 		const defaults = {
-			start: readPrompt("start-description.md"),
-			steer: readPrompt("steer-description.md"),
+			start: renderDescriptionSections(
+				readPrompt("start-description.md"),
+				true,
+			),
+			steer: renderDescriptionSections(
+				readPrompt("steer-description.md"),
+				true,
+			),
 			wait: readPrompt("wait-description.md"),
 		};
 		const cases = [
@@ -3627,8 +3634,14 @@ describe("subagents entry", () => {
 			wait: getTool(pi, "subagent_wait").description,
 		}).toEqual({
 			code: "start_failed",
-			start: readPrompt("start-description.md"),
-			steer: readPrompt("steer-description.md"),
+			start: renderDescriptionSections(
+				readPrompt("start-description.md"),
+				true,
+			),
+			steer: renderDescriptionSections(
+				readPrompt("steer-description.md"),
+				true,
+			),
 			wait: readPrompt("wait-description.md"),
 		});
 	});
@@ -6059,10 +6072,10 @@ describe("M2 background wakeup, active count, query background, and wait detach"
 				printCtx,
 			);
 			expect(getTool(pi, "subagent_start").description).toBe(
-				readPrompt("start-description-wait.md"),
+				renderDescriptionSections(readPrompt("start-description.md"), false),
 			);
 			expect(getTool(pi, "subagent_steer").description).toBe(
-				readPrompt("steer-description-wait.md"),
+				renderDescriptionSections(readPrompt("steer-description.md"), false),
 			);
 			const printWaitProps = (
 				getTool(pi, "subagent_wait").parameters as unknown as {
@@ -6262,10 +6275,10 @@ describe("M2 background wakeup, active count, query background, and wait detach"
 			tuiCtx,
 		);
 		expect(getTool(tuiPi, "subagent_start").description).toBe(
-			readPrompt("start-description.md"),
+			renderDescriptionSections(readPrompt("start-description.md"), true),
 		);
 		expect(getTool(tuiPi, "subagent_steer").description).toBe(
-			readPrompt("steer-description.md"),
+			renderDescriptionSections(readPrompt("steer-description.md"), true),
 		);
 		const tuiQueryProps = (
 			getTool(tuiPi, "subagent_query").parameters as unknown as {
@@ -6282,10 +6295,10 @@ describe("M2 background wakeup, active count, query background, and wait detach"
 			const childPi = createPiFake();
 			await subagents(childPi as unknown as ExtensionAPI);
 			expect(getTool(childPi, "subagent_start").description).toBe(
-				readPrompt("start-description-wait.md"),
+				renderDescriptionSections(readPrompt("start-description.md"), false),
 			);
 			expect(getTool(childPi, "subagent_steer").description).toBe(
-				readPrompt("steer-description-wait.md"),
+				renderDescriptionSections(readPrompt("steer-description.md"), false),
 			);
 			const childWaitProps = (
 				getTool(childPi, "subagent_wait").parameters as unknown as {

@@ -37,6 +37,7 @@ describe("subagents entry config", () => {
 			startDescriptionPromptFile: join(suiteDir, "start.md"),
 			steerDescriptionPromptFile: join(suiteDir, "steer.md"),
 			waitDescriptionPromptFile: join(suiteDir, "wait.md"),
+			queryDescriptionPromptFile: join(suiteDir, "query.md"),
 		};
 		writeFileSync(
 			descriptionFiles.extensionDescriptionPromptFile,
@@ -51,6 +52,10 @@ describe("subagents entry config", () => {
 			"\ncustom steer\t",
 		);
 		writeFileSync(descriptionFiles.waitDescriptionPromptFile, " custom wait ");
+		writeFileSync(
+			descriptionFiles.queryDescriptionPromptFile,
+			" custom query ",
+		);
 		const cases = [
 			{
 				paths: {
@@ -85,6 +90,7 @@ describe("subagents entry config", () => {
 					startDescription: "custom start",
 					steerDescription: "custom steer",
 					waitDescription: "custom wait",
+					queryDescription: "custom query",
 				},
 			},
 		] as const;

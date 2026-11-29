@@ -71,6 +71,7 @@ import {
 	SubagentWaitSyncParameters,
 } from "./contracts";
 import { SubagentCoordinator } from "./coordinator";
+import { renderDescriptionSections } from "./description-sections";
 import type {
 	JournalRecord,
 	LogicalSession,
@@ -155,9 +156,7 @@ import { resolveWorkingDirectory } from "./working-directory";
 
 const EXTENSION_DESCRIPTION = readPrompt("extension-description.md");
 const START_DESCRIPTION = readPrompt("start-description.md");
-const START_WAIT_DESCRIPTION = readPrompt("start-description-wait.md");
 const STEER_DESCRIPTION = readPrompt("steer-description.md");
-const STEER_WAIT_DESCRIPTION = readPrompt("steer-description-wait.md");
 const WAIT_DESCRIPTION = readPrompt("wait-description.md");
 const QUERY_DESCRIPTION = readPrompt("query-description.md");
 const QUERY_SYSTEM_PROMPT = readPrompt("query-system.md");
@@ -323,24 +322,28 @@ function registerInitialSubagentTools(
 		start: registerStartTool(
 			pi,
 			resolveState,
-			interactiveRoot ? START_DESCRIPTION : START_WAIT_DESCRIPTION,
+			renderDescriptionSections(START_DESCRIPTION, interactiveRoot),
 		),
 		steer: registerSteerTool(
 			pi,
 			resolveState,
-			interactiveRoot ? STEER_DESCRIPTION : STEER_WAIT_DESCRIPTION,
+			renderDescriptionSections(STEER_DESCRIPTION, interactiveRoot),
 		),
 		wait: registerWaitTool(
 			pi,
 			resolveState,
 			interactiveRoot ? SubagentWaitParameters : SubagentWaitSyncParameters,
+			renderDescriptionSections(WAIT_DESCRIPTION, interactiveRoot),
 		),
-		query: registerQueryTool(
-			pi,
-			resolveState,
-			completeSimple,
-			interactiveRoot ? SubagentQueryParameters : SubagentQuerySyncParameters,
-		),
+		query: registerQueryTool(pi, resolveState, completeSimple, {
+			parameters: interactiveRoot
+				? SubagentQueryParameters
+				: SubagentQuerySyncParameters,
+			description: renderDescriptionSections(
+				QUERY_DESCRIPTION,
+				interactiveRoot,
+			),
+		}),
 	};
 }
 
@@ -349,17 +352,23 @@ function applyLoadedToolDescriptions(
 	config: SubagentsConfig,
 	state: RuntimeState,
 ): void {
-	registrations.start.description =
-		config.startDescription ??
-		(state.registeredInteractiveRootMode
-			? START_DESCRIPTION
-			: START_WAIT_DESCRIPTION);
-	registrations.steer.description =
-		config.steerDescription ??
-		(state.registeredInteractiveRootMode
-			? STEER_DESCRIPTION
-			: STEER_WAIT_DESCRIPTION);
-	registrations.wait.description = config.waitDescription ?? WAIT_DESCRIPTION;
+	const interactiveRoot = state.registeredInteractiveRootMode;
+	registrations.start.description = renderDescriptionSections(
+		config.startDescription ?? START_DESCRIPTION,
+		interactiveRoot,
+	);
+	registrations.steer.description = renderDescriptionSections(
+		config.steerDescription ?? STEER_DESCRIPTION,
+		interactiveRoot,
+	);
+	registrations.wait.description = renderDescriptionSections(
+		config.waitDescription ?? WAIT_DESCRIPTION,
+		interactiveRoot,
+	);
+	registrations.query.description = renderDescriptionSections(
+		config.queryDescription ?? QUERY_DESCRIPTION,
+		interactiveRoot,
+	);
 }
 
 /** Resolves the runtime initialized by the current session_start event. */
@@ -813,11 +822,12 @@ function registerWaitTool(
 	pi: ExtensionAPI,
 	resolveState: RuntimeStateResolver,
 	parameters: typeof SubagentWaitParameters | typeof SubagentWaitSyncParameters,
+	description: string,
 ): RegisteredDescription {
 	return registerTool(pi, {
 		name: "subagent_wait",
 		label: "Wait for subagents",
-		description: WAIT_DESCRIPTION,
+		description,
 		parameters,
 		renderCall: renderSubagentWaitCall,
 		renderResult: renderSubagentWaitResult,
@@ -870,15 +880,18 @@ function registerQueryTool(
 	pi: ExtensionAPI,
 	resolveState: RuntimeStateResolver,
 	completeSimple: AuxiliaryLlmCompletion,
-	parameters:
-		| typeof SubagentQueryParameters
-		| typeof SubagentQuerySyncParameters,
+	options: {
+		readonly parameters:
+			| typeof SubagentQueryParameters
+			| typeof SubagentQuerySyncParameters;
+		readonly description: string;
+	},
 ): RegisteredDescription {
 	return registerTool(pi, {
 		name: "subagent_query",
 		label: "Query subagent session",
-		description: QUERY_DESCRIPTION,
-		parameters,
+		description: options.description,
+		parameters: options.parameters,
 		renderCall: renderSubagentQueryCall,
 		renderResult: renderSubagentQueryResult,
 		execute: (...args) =>
@@ -1058,17 +1071,22 @@ function syncSubagentToolDefinitionsForMode(
 	state.registeredInteractiveRootMode = interactiveRoot;
 	const { start, steer, wait, query } = state.registrations;
 	syncSubagentBackgroundSchemas(pi, interactiveRoot, wait, query);
-	if (modeChanged && state.config?.startDescription === undefined) {
-		start.description = interactiveRoot
-			? START_DESCRIPTION
-			: START_WAIT_DESCRIPTION;
-		registerPackageTool(pi, start);
-	}
-	if (modeChanged && state.config?.steerDescription === undefined) {
-		steer.description = interactiveRoot
-			? STEER_DESCRIPTION
-			: STEER_WAIT_DESCRIPTION;
-		registerPackageTool(pi, steer);
+	if (modeChanged) {
+		for (const [tool, template] of [
+			[start, state.config?.startDescription ?? START_DESCRIPTION],
+			[steer, state.config?.steerDescription ?? STEER_DESCRIPTION],
+			[wait, state.config?.waitDescription ?? WAIT_DESCRIPTION],
+			[query, state.config?.queryDescription ?? QUERY_DESCRIPTION],
+		] as const) {
+			const nextDescription = renderDescriptionSections(
+				template,
+				interactiveRoot,
+			);
+			if (tool.description !== nextDescription) {
+				tool.description = nextDescription;
+				registerPackageTool(pi, tool);
+			}
+		}
 	}
 }
 

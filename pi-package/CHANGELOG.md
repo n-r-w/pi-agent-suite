@@ -1,6 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [2.23.2] - 2026-11-29
+
+### Added
+
+- `run-subagent` description prompt files now support conditional `{{#background}}` and `{{#wait}}` sections so one file can tailor instructions for interactive background callbacks versus synchronous `subagent_wait` sessions, and `subagent_query` now supports a custom description prompt file like the other subagent tools.
+
+### Changed
+
+- Updated default `subagent_start` and `subagent_query` descriptions to instruct interactive main agents to finish their turn while waiting for background subagents instead of polling readiness or interim progress, and consolidated bundled wait-mode prompt variants into the main prompt files using conditional sections.
 
 ### Fixed
 

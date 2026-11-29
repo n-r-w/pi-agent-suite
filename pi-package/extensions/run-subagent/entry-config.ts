@@ -9,6 +9,7 @@ import {
 	type ReasoningLevel,
 } from "../../shared/reasoning-levels";
 import { hasExactKeys } from "./boundary-validation";
+import { parseDescriptionSections } from "./description-sections";
 import { readSubagentDepth } from "./environment";
 import { errorMessage } from "./error-message";
 
@@ -20,6 +21,7 @@ const DESCRIPTION_PROMPT_FILE_KEYS = [
 	"startDescriptionPromptFile",
 	"steerDescriptionPromptFile",
 	"waitDescriptionPromptFile",
+	"queryDescriptionPromptFile",
 ] as const;
 const CONFIG_KEYS = new Set<string>([
 	"enabled",
@@ -50,6 +52,7 @@ export interface SubagentsConfig {
 	readonly startDescription?: string;
 	readonly steerDescription?: string;
 	readonly waitDescription?: string;
+	readonly queryDescription?: string;
 	readonly issue?: string;
 }
 
@@ -95,6 +98,7 @@ function parseConfigValue(value: unknown): SubagentsConfig {
 	let startDescription: string | undefined;
 	let steerDescription: string | undefined;
 	let waitDescription: string | undefined;
+	let queryDescription: string | undefined;
 	try {
 		({ enabled, maxDepth } = readBaseConfig(value));
 		query = readQueryConfig(Reflect.get(value, "query"));
@@ -114,6 +118,10 @@ function parseConfigValue(value: unknown): SubagentsConfig {
 			value,
 			"waitDescriptionPromptFile",
 		);
+		queryDescription = readConfiguredDescription(
+			value,
+			"queryDescriptionPromptFile",
+		);
 	} catch (error) {
 		return invalidConfig(errorMessage(error));
 	}
@@ -125,6 +133,7 @@ function parseConfigValue(value: unknown): SubagentsConfig {
 		...(startDescription === undefined ? {} : { startDescription }),
 		...(steerDescription === undefined ? {} : { steerDescription }),
 		...(waitDescription === undefined ? {} : { waitDescription }),
+		...(queryDescription === undefined ? {} : { queryDescription }),
 	};
 }
 
@@ -225,6 +234,10 @@ function readConfiguredTextFile(
 	}
 	if (content.length === 0) {
 		throw new Error(`${field} must reference a non-empty file`);
+	}
+	const parsed = parseDescriptionSections(content);
+	if (parsed.kind === "invalid") {
+		throw new Error(`${field} has invalid section markers: ${parsed.issue}`);
 	}
 	return content;
 }

@@ -32,9 +32,12 @@ If the file is missing, the extension uses:
 | `startDescriptionPromptFile` | No | Non-empty absolute or home-prefixed path | Bundled `prompts/start-description.md` | Replaces the model-visible `subagent_start` description with the file's trimmed content. |
 | `steerDescriptionPromptFile` | No | Non-empty absolute or home-prefixed path | Bundled `prompts/steer-description.md` | Replaces the model-visible `subagent_steer` description with the file's trimmed content. |
 | `waitDescriptionPromptFile` | No | Non-empty absolute or home-prefixed path | Bundled `prompts/wait-description.md` | Replaces the model-visible `subagent_wait` description with the file's trimmed content. |
+| `queryDescriptionPromptFile` | No | Non-empty absolute or home-prefixed path | Bundled `prompts/query-description.md` | Replaces the model-visible `subagent_query` description with the file's trimmed content. |
 | `query` | No | Object | `{}` | Configures the auxiliary model and system prompt used by `subagent_query`. |
 
 Each description file must be readable and contain non-whitespace text after trimming. The keys are independent: an omitted key keeps its matching bundled description even when another description uses a custom file.
+
+All five description prompt files (`extensionDescriptionPromptFile`, `startDescriptionPromptFile`, `steerDescriptionPromptFile`, `waitDescriptionPromptFile`, and `queryDescriptionPromptFile`) support conditional `{{#background}}...{{/background}}` and `{{#wait}}...{{/wait}}` sections. Interactive root sessions where `subagent_wait` is hidden render `{{#background}}` sections; child and non-UI sessions where `subagent_wait` is active render `{{#wait}}` sections. Marker-only lines are stripped. Unknown, nested, unmatched, or unclosed section markers fail the configuration closed.
 
 `query` accepts only these fields:
 
@@ -68,6 +71,7 @@ Example:
   "startDescriptionPromptFile": "/absolute/path/to/subagent-start.md",
   "steerDescriptionPromptFile": "/absolute/path/to/subagent-steer.md",
   "waitDescriptionPromptFile": "/absolute/path/to/subagent-wait.md",
+  "queryDescriptionPromptFile": "/absolute/path/to/subagent-query.md",
   "query": {
     "model": {
       "id": "analyst-complex",
@@ -78,7 +82,7 @@ Example:
 }
 ```
 
-The configuration object accepts only the seven top-level keys listed above. Invalid JSON, unsupported keys, invalid values, or one unreadable or empty configured prompt file fail the complete configuration closed. All four tools remain registered with bundled descriptions, while runtime behavior and the management screen remain disabled. Existing operations fail with `start_failed`; `subagent_query` fails with `query_failed`. No valid custom value from the same configuration is applied.
+The configuration object accepts only the eight top-level keys listed above. Invalid JSON, unsupported keys, invalid values, invalid section markers, or one unreadable or empty configured prompt file fail the complete configuration closed. All four tools remain registered with bundled descriptions, while runtime behavior and the management screen remain disabled. Existing operations fail with `start_failed`; `subagent_query` fails with `query_failed`. No valid custom value from the same configuration is applied.
 
 Configuration and description files are read once while the extension runtime starts and before Pi creates its first model snapshot. Restart Pi to apply file or configuration changes; the extension does not reload them in a running session.
 
