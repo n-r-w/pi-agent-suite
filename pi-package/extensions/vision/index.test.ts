@@ -530,12 +530,6 @@ function createDeferred<T>(): {
 	return { promise, resolve, reject };
 }
 
-async function flushMicrotasks(): Promise<void> {
-	for (let i = 0; i < 20; i += 1) {
-		await new Promise((resolve) => setTimeout(resolve, 1));
-	}
-}
-
 describe("vision background integration", () => {
 	test("registers optional background and wait_seconds without minimum constraint", async () => {
 		const tool = await startConfiguredTextOnlyTool();
@@ -611,7 +605,7 @@ describe("vision background integration", () => {
 			expect(host.sentMessages).toHaveLength(0);
 
 			gate.resolve();
-			await flushMicrotasks();
+			await host.waitForSentMessages(1);
 
 			expect(host.sentMessages).toHaveLength(1);
 			expect(host.sentMessages[0]?.message.customType).toBe(
@@ -691,7 +685,7 @@ describe("vision background integration", () => {
 			expect(coordinator.getActiveBackgroundCount()).toBe(1);
 
 			gate.resolve();
-			await flushMicrotasks();
+			await host.waitForSentMessages(1);
 
 			expect(host.sentMessages).toHaveLength(1);
 			expect(host.sentMessages[0]?.message.details?.status).toBe("completed");
@@ -799,6 +793,7 @@ describe("vision background integration", () => {
 			// Background abort via coordinator
 			const host = createBackgroundVisionPi();
 			const coordinator = getOrCreateBackgroundTaskCoordinator(host.pi);
+			const readyToAbort = createDeferred<void>();
 			let abortedSeen = false;
 			vision(host.pi, {
 				readConfigFile: async () => configuredFile(),
@@ -812,6 +807,7 @@ describe("vision background integration", () => {
 							},
 							{ once: true },
 						);
+						readyToAbort.resolve();
 					}),
 			});
 			await host.handlers.get("session_start")?.[0]?.(
@@ -829,7 +825,7 @@ describe("vision background integration", () => {
 				undefined,
 				{ ...context({ input: ["text"] }), cwd: directory } as never,
 			);
-			await flushMicrotasks();
+			await readyToAbort.promise;
 
 			coordinator.handleAgentEnd(
 				{
@@ -838,7 +834,6 @@ describe("vision background integration", () => {
 				},
 				{ signal: undefined } as unknown as ExtensionContext,
 			);
-			await flushMicrotasks();
 
 			expect(abortedSeen).toBe(true);
 			expect(host.sentMessages).toHaveLength(0);
