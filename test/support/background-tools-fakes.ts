@@ -183,7 +183,7 @@ export interface BackgroundE2ESandboxOptions {
 	readonly enableMcp?: boolean;
 	readonly enableConsultAdvisor?: boolean;
 	readonly childAgentProcess?: boolean;
-	readonly uiMode?: "tui" | "print";
+	readonly uiMode?: "tui" | "rpc" | "print";
 	readonly previousPath?: string;
 	readonly seedCompactionHistory?: boolean;
 	readonly triggerReserveTokens?: number;
@@ -1497,7 +1497,7 @@ async function bindAndWrapHarness(input: {
 	});
 	const bindMode = input.options.uiMode ?? "tui";
 	await input.session.bindExtensions({
-		...(bindMode === "tui" ? { uiContext: ui.createUIContext() } : {}),
+		...(bindMode !== "print" ? { uiContext: ui.createUIContext() } : {}),
 		mode: bindMode,
 		onError: (err) => {
 			extensionErrors.push(err);

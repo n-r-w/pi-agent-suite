@@ -20,6 +20,7 @@ import {
 	formatBackgroundCallbackPayload,
 	runWithBackgroundSupport,
 } from "../../shared/background-tasks/runner.ts";
+import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode.ts";
 import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
 import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
 import {
@@ -144,8 +145,8 @@ interface RegisteredMcpToolEntry {
 	readonly includeBackgroundParams: boolean;
 }
 
-interface SessionStartContextLike {
-	readonly hasUI: boolean;
+interface SessionStartContextLike
+	extends Pick<ExtensionContext, "hasUI" | "mode"> {
 	readonly sessionManager: ExtensionContext["sessionManager"];
 	readonly ui: {
 		notify(message: string, type?: "info" | "warning" | "error"): void;
@@ -528,7 +529,8 @@ function registerStartupCatalog({
 		servers: config.mcpServers,
 		widgetLineBudget: config.widgetLineBudget,
 		includeBackgroundParams:
-			!isChildAgentProcess(options.runtimeEnv) && options.ctx.hasUI !== false,
+			!isChildAgentProcess(options.runtimeEnv) &&
+			isInteractiveTuiSession(options.ctx),
 	});
 	replaceRuntimeCatalog(
 		options,

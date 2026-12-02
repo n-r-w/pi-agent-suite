@@ -43,6 +43,7 @@ import {
 	extractResultText,
 	runWithBackgroundSupport,
 } from "../../shared/background-tasks/runner.ts";
+import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode.ts";
 import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
 import {
 	collectLoadedSkillRoots,
@@ -268,7 +269,7 @@ export default function consultAdvisor(
 	pi.on("session_start", (_event, ctx) => {
 		const nextAdvertise =
 			!isChild &&
-			ctx.hasUI !== false &&
+			isInteractiveTuiSession(ctx) &&
 			getBackgroundTaskCoordinator(pi)?.isEnabledForTool(TOOL_NAME) === true;
 		if (nextAdvertise !== advertisedBackground) {
 			advertisedBackground = nextAdvertise;

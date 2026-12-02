@@ -19,6 +19,7 @@ import {
 	finishAsyncCallbackBuffering,
 } from "../../shared/background-tasks/completion-gate";
 import { getBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator";
+import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode";
 import { createChildAuthStartupDiagnosticRecorder } from "../../shared/child-auth-startup-diagnostic";
 import {
 	type ChildStartupConfig,
@@ -499,7 +500,9 @@ async function handleSessionStart(
 	}
 	state.workerBridge ??= installWorkerRuntimeBridge();
 	state.hideWaitTool =
-		ctx.hasUI && !isChildAgentEnvironment() && state.workerBridge === undefined;
+		isInteractiveTuiSession(ctx) &&
+		!isChildAgentEnvironment() &&
+		state.workerBridge === undefined;
 	syncSubagentToolDefinitionsForMode(pi, state);
 	const wasPromptPublished = state.promptPublished;
 	if (!wasPromptPublished) {
@@ -862,7 +865,7 @@ function registerWaitTool(
 				}
 				return await executeRootWaitWithBackground({
 					pi,
-					hasUI: ctx.hasUI,
+					interactiveTui: isInteractiveTuiSession(ctx),
 					state,
 					coordinator: rootRuntime.coordinator,
 					owner: rootRuntime.owner,
@@ -1220,12 +1223,11 @@ async function createRootRuntime(
 		() => rootRuntimeRef !== undefined && state.rootRuntime === rootRuntimeRef,
 	);
 	const isChild = isChildAgentEnvironment();
-	const writer = createActiveWriter(
-		pi,
-		ctx,
-		owner,
-		!isChild && ctx.hasUI ? feedbackDelivery.deliverLive : undefined,
-	);
+	const deliverLive =
+		!isChild && isInteractiveTuiSession(ctx)
+			? feedbackDelivery.deliverLive
+			: undefined;
+	const writer = createActiveWriter(pi, ctx, owner, deliverLive);
 	const bridge = new RootRuntimeBridge();
 	let supervisor: InvocationSupervisor | undefined;
 	const store = createRootSessionStore(bridge, () => supervisor);

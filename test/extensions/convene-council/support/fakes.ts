@@ -40,6 +40,7 @@ export interface ContextFakeOptions {
 export interface ContextFake {
 	readonly cwd: string;
 	readonly hasUI?: boolean;
+	readonly mode: "tui";
 	readonly model: Model<Api> | undefined;
 	readonly modelRegistry: {
 		find(provider: string, modelId: string): Model<Api> | undefined;
@@ -137,6 +138,7 @@ export function createContext(
 	return {
 		cwd: "/tmp/project",
 		hasUI: true,
+		mode: "tui",
 		notifications,
 		model: models[0],
 		modelRegistry: createModelRegistry(models, options.authResult),

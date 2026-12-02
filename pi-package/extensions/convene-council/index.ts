@@ -20,6 +20,7 @@ import {
 	extractResultText,
 	runWithBackgroundSupport,
 } from "../../shared/background-tasks/runner.ts";
+import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode.ts";
 import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
 import { createChildAuthStartupDiagnosticRecorder } from "../../shared/child-auth-startup-diagnostic";
 import { readChildStartupConfig } from "../../shared/child-startup-config";
@@ -134,7 +135,7 @@ export default function conveneCouncil(
 	pi.on("session_start", (_event, ctx) => {
 		const nextAdvertise =
 			!isChild &&
-			ctx.hasUI !== false &&
+			isInteractiveTuiSession(ctx) &&
 			getBackgroundTaskCoordinator(pi)?.isEnabledForTool(TOOL_NAME) === true;
 		if (nextAdvertise !== advertisedBackground) {
 			advertisedBackground = nextAdvertise;

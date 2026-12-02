@@ -157,6 +157,7 @@ function createToolContext(
 		},
 		cwd: "/tmp/project",
 		hasUI: true,
+		mode: "tui",
 		model: models[0],
 		modelRegistry: {
 			find(provider: string, modelId: string): Model<Api> | undefined {
@@ -290,7 +291,7 @@ function createBackgroundPiHost(): {
 			readonly content: string;
 		}[];
 	}) => void;
-	readonly emitSessionStart: (hasUI: boolean) => Promise<void>;
+	readonly emitRpcSessionStart: () => Promise<void>;
 	readonly setThinkingLevel: (level: string) => void;
 } {
 	const events = createEventBus();
@@ -361,12 +362,13 @@ function createBackgroundPiHost(): {
 				).catch(() => {});
 			}
 		},
-		async emitSessionStart(hasUI: boolean) {
+		async emitRpcSessionStart() {
 			for (const handler of handlers.get("session_start") ?? []) {
 				await handler(
 					{ type: "session_start", reason: "startup" },
 					{
-						hasUI,
+						hasUI: true,
+						mode: "rpc",
 						cwd: "/tmp/project",
 					},
 				);
@@ -858,7 +860,7 @@ describe("consult-advisor background integration", () => {
 		});
 	});
 
-	test("omits background and wait_seconds from schema on non-interactive session_start", async () => {
+	test("omits background and wait_seconds from the RPC tool schema even when RPC has UI", async () => {
 		await withIsolatedAgentDir(async (agentDir) => {
 			await writeSuiteConfig(agentDir, "consult-advisor", {
 				retry: { maxRetries: 0 },
@@ -868,7 +870,7 @@ describe("consult-advisor background integration", () => {
 			consultAdvisor(host.pi, {
 				completeSimple: createCompletionFake("ok").completeSimple,
 			});
-			await host.emitSessionStart(false);
+			await host.emitRpcSessionStart();
 			const tool = getAdvisorTool(
 				host.pi as ExtensionAPI & { readonly tools: ToolDefinition[] },
 			);

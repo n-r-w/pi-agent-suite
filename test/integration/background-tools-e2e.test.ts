@@ -1576,7 +1576,7 @@ describe("Tier 1: F5 Callback Delivery & Session Wakeup", () => {
 		E2E_TIMEOUT_MS,
 	);
 
-	test.each(["tui", "print"] as const)(
+	test.each(["tui", "rpc", "print"] as const)(
 		"F5.T1.4 idle root records child completion in %s mode",
 		async (uiMode) => {
 			await withSandbox(
@@ -1616,7 +1616,7 @@ describe("Tier 1: F5 Callback Delivery & Session Wakeup", () => {
 					expect(harness.session.isIdle).toBe(true);
 
 					harness.sandbox.controlServer.releaseGate("f5-sub-gate");
-					if (uiMode === "print") {
+					if (uiMode !== "tui") {
 						await harness.waitForEvent(
 							() =>
 								extractSubagentFeedbackMessages(harness.session).length === 1,
@@ -3274,9 +3274,9 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 		E2E_TIMEOUT_MS,
 	);
 
-	test(
-		"F2.T2.4 subagent_wait in print mode rejects wait_seconds and waits synchronously until child completes",
-		async () => {
+	test.each(["print", "rpc"] as const)(
+		"F2.T2.4 subagent_wait in %s mode waits for feedback before settlement and rejects wait_seconds",
+		async (uiMode) => {
 			let startedSessionId = 1;
 			let syncWaitIssuedResolve!: () => void;
 			const syncWaitIssued = new Promise<void>((resolve) => {
@@ -3284,7 +3284,7 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 			});
 			await withSandbox(
 				{
-					uiMode: "print",
+					uiMode,
 					backgroundToolsConfig: {
 						waitTimeoutSeconds: 0.05,
 						tools: { subagent_wait: { waitTimeoutSeconds: 0.05 } },
@@ -3333,6 +3333,9 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 					},
 				},
 				async (harness) => {
+					expect(harness.session.getActiveToolNames()).toContain(
+						"subagent_wait",
+					);
 					const allTools = harness.session.getAllTools();
 					const bashInfo = allTools.find((tool) => tool.name === "bash");
 					const waitInfo = allTools.find(
@@ -3370,8 +3373,9 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 						startEnd?.result,
 					);
 					await syncWaitIssued;
-					// Wait longer than 50ms waitTimeoutSeconds to prove print mode does NOT detach to background.
+					// Wait past the configured detach threshold while the child remains gated.
 					await Bun.sleep(120);
+					expect(countSettled(harness)).toBe(0);
 					const rejectedWait = findToolEndEvents(harness, "subagent_wait")[0];
 					expect(rejectedWait?.isError).toBe(true);
 					expect(findToolEndEvents(harness, "subagent_wait")).toHaveLength(1);
@@ -3388,6 +3392,14 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 						(waitEnds[1]?.result as { details?: { outcome?: string } })?.details
 							?.outcome,
 					).toBe("feedback");
+					expect(
+						harness.events
+							.filter(
+								(event) =>
+									event === waitEnds[1] || event.type === "agent_settled",
+							)
+							.map((event) => event.type),
+					).toEqual(["tool_execution_end", "agent_settled"]);
 				},
 			);
 		},

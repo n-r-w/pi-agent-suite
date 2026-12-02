@@ -18,6 +18,7 @@ import type {
 	RunWithBackgroundSupportOptions,
 } from "./contracts.ts";
 import { getBackgroundTaskCoordinator } from "./coordinator.ts";
+import { isInteractiveTuiSession } from "./session-mode.ts";
 
 /** Bounds repeated arguments in model-facing notices, not the task label shown in the UI. */
 const NOTICE_LABEL_LIMIT = 80;
@@ -55,7 +56,7 @@ export async function runWithBackgroundSupport<T = unknown>(
 	if (isChildAgentProcess(runtimeEnv)) {
 		return runSynchronously(options);
 	}
-	if (!options.ctx.hasUI) {
+	if (!isInteractiveTuiSession(options.ctx)) {
 		if (options.background === true || options.waitSeconds !== undefined) {
 			throw new Error(
 				`Background execution is not available for ${options.toolName} in non-interactive mode (background and wait_seconds are unsupported)`,

@@ -18,6 +18,7 @@ import {
 	type BackgroundTaskCoordinator,
 } from "../../shared/background-tasks/contracts.ts";
 import { getOrCreateBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator.ts";
+import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode.ts";
 import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
 import {
 	acquireSessionStatusRow,
@@ -173,8 +174,9 @@ async function handleSessionStartLifecycle(
 		activeCoordinator.setConfig(configResult.config);
 	}
 
+	const interactiveTui = isInteractiveTuiSession(ctx);
 	const nextAdvertiseBashBackground =
-		ctx.hasUI &&
+		interactiveTui &&
 		state.configLoadedValid &&
 		activeCoordinator.isEnabledForTool("bash");
 	if (nextAdvertiseBashBackground !== state.advertisedBashBackground) {
@@ -198,7 +200,7 @@ async function handleSessionStartLifecycle(
 		typeof (pi as { readonly getAllTools?: unknown }).getAllTools === "function"
 	) {
 		const allowBackgroundTasksTool =
-			ctx.hasUI &&
+			interactiveTui &&
 			state.configLoadedValid &&
 			activeCoordinator.getConfig().enabled;
 		getAgentRuntimeComposition(pi).setRestrictiveToolFilter(
@@ -211,8 +213,7 @@ async function handleSessionStartLifecycle(
 	}
 
 	if (
-		ctx.mode !== "tui" ||
-		!ctx.hasUI ||
+		!interactiveTui ||
 		!state.configLoadedValid ||
 		!activeCoordinator.getConfig().enabled
 	) {

@@ -37,7 +37,7 @@ If the file is missing, the extension uses:
 
 Each description file must be readable and contain non-whitespace text after trimming. The keys are independent: an omitted key keeps its matching bundled description even when another description uses a custom file.
 
-All five description prompt files (`extensionDescriptionPromptFile`, `startDescriptionPromptFile`, `steerDescriptionPromptFile`, `waitDescriptionPromptFile`, and `queryDescriptionPromptFile`) support conditional `{{#background}}...{{/background}}` and `{{#wait}}...{{/wait}}` sections. Interactive root sessions where `subagent_wait` is hidden render `{{#background}}` sections; child and non-UI sessions where `subagent_wait` is active render `{{#wait}}` sections. Marker-only lines are stripped. Unknown, nested, unmatched, or unclosed section markers fail the configuration closed.
+All five description prompt files (`extensionDescriptionPromptFile`, `startDescriptionPromptFile`, `steerDescriptionPromptFile`, `waitDescriptionPromptFile`, and `queryDescriptionPromptFile`) support conditional `{{#background}}...{{/background}}` and `{{#wait}}...{{/wait}}` sections. Interactive root TUI sessions where `subagent_wait` is hidden render `{{#background}}` sections; child, RPC, print, and JSON sessions render `{{#wait}}` sections. Marker-only lines are stripped. Unknown, nested, unmatched, or unclosed section markers fail the configuration closed.
 
 `query` accepts only these fields:
 
@@ -380,7 +380,7 @@ If terminal completion and steering overlap, exactly one invocation accepts the 
 
 Waits for the first terminal feedback from selected direct children that are active when the wait begins.
 
-In interactive root sessions (`ctx.hasUI` and not a child agent process), `run-subagent` hides `subagent_wait` from active tools so the orchestrator finishes its turn and relies on automatic live `subagents-feedback` wakeup instead of blocking or polling. `subagent_wait` remains active in child subagents (subject to `maxDepth` and agent `tools` policy) and in non-interactive (`-p`) root sessions, and stays registered for agent tool-policy validation.
+In an interactive root TUI session, `run-subagent` hides `subagent_wait` from active tools so the orchestrator can finish its turn and resume when `subagents-feedback` arrives. In child, RPC, print, and JSON sessions, `subagent_wait` remains available subject to the agent's tool policy.
 
 | Name | Required | Type or shape | Meaning |
 | --- | --- | --- | --- |
@@ -441,7 +441,7 @@ If no selected feedback is observed strictly before the timeout, the tool return
 
 Timeout does not stop or change any child. Feedback observed at the timeout boundary belongs to owner history rather than the timed-out wait.
 
-In an interactive non-child root session (`ctx.hasUI`) with [background-tools](background-tools.md) enabled for `subagent_wait`:
+In an interactive root TUI session with [background-tools](background-tools.md) enabled for `subagent_wait`:
 
 - `subagent_wait` admits the wait first so admission errors (`unknown_session`, `not_owner`, `wait_already_active`) and immediate `no_active_sessions` behave normally.
 - Explicit `timeout` is never shortened by the global `background-tools` `waitTimeoutSeconds` (`30`s) default; an automatic detach timer is armed only when `wait_seconds > 0` is passed or `tools.subagent_wait.waitTimeoutSeconds > 0` is configured in `background-tools/config.json`.
@@ -456,7 +456,7 @@ In an interactive non-child root session (`ctx.hasUI`) with [background-tools](b
 }
 ```
 
-- Non-interactive root invocations (`pi -p`, `--mode json`, `!ctx.hasUI`) keep `subagent_wait` synchronous and reject explicit `background: true` or `wait_seconds` arguments.
+- Root RPC, print, and JSON sessions keep `subagent_wait` synchronous and reject explicit `background: true` or `wait_seconds` arguments.
 - Child and worker processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1` or nested worker bridges) bypass wait backgrounding and retain synchronous waits.
 
 Each owner can have at most one active wait. When eligible waits overlap, one becomes active and every other call fails with `wait_already_active`. A wait observes only the selected sessions that were active when that wait began.
@@ -499,9 +499,8 @@ History delivery includes `Duration: N seconds` between the completion header an
 
 History delivery follows the owner's turn boundary and [background-tools](background-tools.md) `deliverAs` setting (default `"steer"`):
 
-- In a live interactive root session, terminal child feedback is delivered with `triggerTurn: true` and `deliverAs`: `"steer"` and `"followUp"` start a new agent turn when idle (or queue according to `deliverAs` while a turn is running), whereas `"nextTurn"` attaches the feedback to the next user prompt. Live subagent results and background tool results share a queue during compaction and are delivered in completion order. Session shutdown discards queued results.
-- In child subagents (`triggerTurn: false`) and one-shot non-interactive root invocations (`pi -p`, `--mode json`), `subagent_wait` remains active so the caller waits for any child response needed before finishing its turn.
-- In print and JSON modes, an active root session records terminal child feedback in its history without starting another model request. Use `subagent_wait` to wait for a child before the process exits.
+- In an interactive root TUI session, terminal child feedback is delivered with `triggerTurn: true` and `deliverAs`: `"steer"` and `"followUp"` start a new agent turn when idle (or queue according to `deliverAs` while a turn is running), whereas `"nextTurn"` attaches the feedback to the next user prompt. Live subagent results and background tool results share a queue during compaction and are delivered in completion order. Session shutdown discards queued results.
+- In RPC, print, and JSON modes, an active root session records terminal child feedback in its history without starting another model request. Use `subagent_wait` when the current run needs the result of an active child. Child sessions also wait explicitly.
 - During historical startup reconciliation of interrupted pre-shutdown feedback, history entries are appended with `triggerTurn: false` so reopening a session records missed feedback without automatically starting a new turn.
 
 A timeout, a no-active result, or feedback from an unselected child does not change child execution.

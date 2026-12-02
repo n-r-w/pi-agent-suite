@@ -23,7 +23,7 @@ Allow long-running tools in `pi-agent-suite` to run in the background (explicitl
   - `background-tools` extension (`~/.pi/agent/agent-suite/background-tools/config.json`, `bash` override, unified `background_tasks` tool and `/tasks` command, `Ctrl+B` terminal input gating, `session-status-panel` row, `background-task-result` custom message renderer).
   - `run-subagent` live root `subagents-feedback` wakeup (`triggerTurn: true`), `subagent_wait` detach (`cancelWait`) and interactive-root hiding, `subagent_query` backgrounding, startup `reconstructActive` recovery for `history-pending` feedback, `Ctrl+X` active-subagent stop in `Ctrl+Alt+S` / `/subagents`, and `RUN_SUBAGENT_ACTIVE_COUNT_CHANNEL`.
   - Background parameters (`background`, `wait_seconds`) and hints on `convene_council`, `consult_advisor`, `describe_image`, and generated MCP tools (with collision/badge preservation, per-call `AbortSignal` isolation, `ImageContent` callback forwarding, and `AbortSignal` propagation in `mcp-wrapper`).
-  - Synchronous execution and explicit rejection of `background` / `wait_seconds` in one-shot non-interactive modes (`pi -p` / `--mode json`, `!ctx.hasUI`).
+  - Synchronous execution and explicit rejection of `background` / `wait_seconds` in root RPC, print, and JSON modes.
   - Synchronous and callback-race-safe completion gating in `completion-sound` and `cmux`.
 - **Out of scope**:
   - Windows `powershell` tool additions.
@@ -56,7 +56,7 @@ Allow long-running tools in `pi-agent-suite` to run in the background (explicitl
   - Goal achievement: Full.
   - Feasibility: Confirmed (`run-subagent/background-integration.ts`, `run-subagent/index.ts`, `run-subagent/persistence.ts`).
   - Example: pressing `Ctrl+B` during `subagent_wait` detaches the wait with `outcome: "backgrounded"` while the observed child subagent keeps running and later resumes the root session via `subagents-feedback`.
-- [X] FRQ-05: Keep child agent processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1` or worker bridge) and non-interactive one-shot invocations (`pi -p`, `--mode json`, `!ctx.hasUI`) synchronous, rejecting explicit `background` / `wait_seconds` in non-interactive mode, hiding `background_tasks` when non-interactive, and preserving upstream generated MCP tool schemas/arguments/rendering when an MCP server tool already defines `background` or `wait_seconds` (while isolating per-call aborts from shared MCP connections and preserving callback images).
+- [X] FRQ-05: Keep child agent processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1` or worker bridge) and root RPC, print, and JSON sessions synchronous, rejecting explicit `background` / `wait_seconds` in non-interactive mode, hiding `background_tasks` when non-interactive, and preserving upstream generated MCP tool schemas/arguments/rendering when an MCP server tool already defines `background` or `wait_seconds` (while isolating per-call aborts from shared MCP connections and preserving callback images).
   - Origin: requirement R2, MCP protocol compatibility, and non-interactive safety.
   - Goal: keep child RPC `agent_settled` termination predictable, prevent `-p` / `--mode json` from returning `0` while backgrounded tasks get dropped, and avoid breaking existing MCP tool contracts.
   - Goal achievement: Full.

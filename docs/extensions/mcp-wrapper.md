@@ -95,13 +95,13 @@ Expanded calls retain their complete serialized arguments. Expanded results reta
 
 Generated MCP tools (`<server_slug>_<tool_slug>`) integrate with [background-tools](background-tools.md):
 
-- Each generated tool schema injects optional `background` (`boolean`) and `wait_seconds` (`number`, validated at runtime as finite `>= 0`) unless the upstream MCP tool schema owns that name or restricts added properties. For example, the wrapper leaves schemas using `maxProperties`, a restrictive `propertyNames`, or a reference to a closed object unchanged.
+- In an interactive root TUI session, each eligible generated tool schema adds optional `background` (`boolean`) and `wait_seconds` (`number`, validated at runtime as finite `>= 0`) unless the upstream MCP tool schema owns that name or restricts added properties. For example, the wrapper leaves schemas using `maxProperties`, a restrictive `propertyNames`, or a reference to a closed object unchanged.
 - When an upstream MCP tool declares its own `background` or `wait_seconds` property, the wrapper forwards the caller's value unchanged. A name listed in `required` or used as a key or list item in `dependentRequired` belongs to the upstream tool even without a `properties` entry.
 - While waiting in the foreground, calls emit an initial `"Calling <toolName>..."` update.
 - Once backgrounded, `AbortSignal` propagation cancels only the affected `callTool` request without closing the shared MCP server connection or triggering closed-connection recovery retries (and propagates `AbortError` if aborted during a recovery attempt), while `settings.timeouts.callSeconds` and `settings.timeouts.maxTotalSeconds` remain the MCP execution time limits. MCP responses with `isError: true` settle as `failed` callbacks, and callback payloads preserve image content parts alongside text.
 - Background badges (`[background]` / `(wait Ns)`) apply only to wrapper-injected parameters and ignore colliding upstream MCP `background` / `wait_seconds` arguments.
 - On `session_start` and `session_shutdown`, `mcp-wrapper` notifies `getBackgroundTaskCoordinator(pi)` (`handleSessionStart()` / `handleSessionShutdown()`) before closing active MCP clients (`await manager?.closeAll()`) so transport teardown cannot trigger spurious `background-task-result` callbacks regardless of extension load order.
-- In child agent processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1`) and non-interactive modes (`!ctx.hasUI`), generated MCP tools run synchronously without background hints (and non-interactive root calls reject explicit `background` / `wait_seconds`).
+- In child, RPC, print, and JSON sessions, generated MCP tools run in the foreground and omit wrapper-injected background parameters. Root calls reject explicit wrapper-only `background: true` or `wait_seconds` arguments; the wrapper still forwards parameters owned by the MCP server.
 
 ## Result size
 

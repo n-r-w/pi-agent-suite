@@ -118,7 +118,7 @@ describe("background-tasks runner", () => {
 		// 1. Missing coordinator
 		const noCoord = await runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "c0",
 			toolName: "bash",
 			label: "echo hi",
@@ -140,7 +140,7 @@ describe("background-tasks runner", () => {
 		const coordinator = getOrCreateBackgroundTaskCoordinator(pi);
 		const childRes = await runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: false, signal: undefined },
+			ctx: { hasUI: false, mode: "print", signal: undefined },
 			toolCallId: "c1",
 			toolName: "bash",
 			label: "echo child",
@@ -166,7 +166,7 @@ describe("background-tasks runner", () => {
 		});
 		const disabledRes = await runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "c2",
 			toolName: "bash",
 			label: "echo disabled",
@@ -190,7 +190,7 @@ describe("background-tasks runner", () => {
 		abortedController.abort();
 		const preAbortedRes = await runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "c3",
 			toolName: "bash",
 			label: "echo aborted",
@@ -222,7 +222,7 @@ describe("background-tasks runner", () => {
 		const callerAbort = new AbortController();
 		const result = await runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "fast-1",
 			toolName: "bash",
 			label: "echo ok",
@@ -259,7 +259,7 @@ describe("background-tasks runner", () => {
 		await expect(
 			runWithBackgroundSupport({
 				pi,
-				ctx: { hasUI: true, signal: undefined },
+				ctx: { hasUI: true, mode: "tui", signal: undefined },
 				toolCallId: "fast-err",
 				toolName: "bash",
 				label: "fail",
@@ -282,7 +282,7 @@ describe("background-tasks runner", () => {
 		const deferred = createDeferred<AgentToolResult<undefined>>();
 		const pending = runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "fast-abort",
 			toolName: "bash",
 			label: "sleep",
@@ -324,7 +324,7 @@ describe("background-tasks runner", () => {
 
 		const fgPromise = runWithBackgroundSupport<{ exit: number }>({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "to-1",
 			toolName: "bash",
 			label: "long build",
@@ -422,7 +422,7 @@ describe("background-tasks runner", () => {
 		const d1 = createDeferred<AgentToolResult<undefined>>();
 		const r1 = await runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "imm-1",
 			toolName: "bash",
 			label: "cmd1",
@@ -444,7 +444,7 @@ describe("background-tasks runner", () => {
 		const d2 = createDeferred<AgentToolResult<undefined>>();
 		const r2 = await runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "imm-2",
 			toolName: "bash",
 			label: "cmd2",
@@ -497,7 +497,7 @@ describe("background-tasks runner", () => {
 		const deferred = createDeferred<AgentToolResult<undefined>>();
 		const fgPromise = runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "manual-1",
 			toolName: "bash",
 			label: "watch",
@@ -560,7 +560,7 @@ describe("background-tasks runner", () => {
 
 		const fgPromise = runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: true, signal: undefined },
+			ctx: { hasUI: true, mode: "tui", signal: undefined },
 			toolCallId: "abort-race-1",
 			toolName: "bash",
 			label: "cleanup",
@@ -608,7 +608,10 @@ describe("background-tasks runner", () => {
 		expect(sentMessages).toHaveLength(0);
 	});
 
-	test("keeps execution synchronous in non-interactive mode (hasUI: false) and rejects explicit background or wait_seconds", async () => {
+	test.each([
+		{ mode: "print", hasUI: false },
+		{ mode: "rpc", hasUI: true },
+	] as const)("keeps execution synchronous in $mode and rejects explicit background or wait_seconds", async (context) => {
 		const timers = createFakeTimers();
 		const { pi, sentMessages } = createFakePi();
 		const coordinator = getOrCreateBackgroundTaskCoordinator(pi, {
@@ -622,7 +625,7 @@ describe("background-tasks runner", () => {
 		await expect(
 			runWithBackgroundSupport({
 				pi,
-				ctx: { hasUI: false, signal: undefined },
+				ctx: { ...context, signal: undefined },
 				toolCallId: "p-reject-bg",
 				toolName: "bash",
 				label: "echo nope",
@@ -640,7 +643,7 @@ describe("background-tasks runner", () => {
 		await expect(
 			runWithBackgroundSupport({
 				pi,
-				ctx: { hasUI: false, signal: undefined },
+				ctx: { ...context, signal: undefined },
 				toolCallId: "p-reject-wait",
 				toolName: "bash",
 				label: "echo nope",
@@ -658,7 +661,7 @@ describe("background-tasks runner", () => {
 		const syncGate = createDeferred<AgentToolResult<undefined>>();
 		const syncPromise = runWithBackgroundSupport({
 			pi,
-			ctx: { hasUI: false, signal: undefined },
+			ctx: { ...context, signal: undefined },
 			toolCallId: "p-sync",
 			toolName: "bash",
 			label: "slow sync",

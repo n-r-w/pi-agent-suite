@@ -22,6 +22,7 @@ import {
 	extractResultText,
 	runWithBackgroundSupport,
 } from "../../shared/background-tasks/runner.ts";
+import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode.ts";
 import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
 import { isAbortError } from "../../shared/retry.ts";
 import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
@@ -129,7 +130,7 @@ export default function vision(
 	pi.on("session_start", async (_event, ctx) => {
 		const nextAdvertise =
 			!isChild &&
-			ctx.hasUI !== false &&
+			isInteractiveTuiSession(ctx) &&
 			getBackgroundTaskCoordinator(pi)?.isEnabledForTool(TOOL_NAME) === true;
 		if (nextAdvertise !== advertisedBackground) {
 			advertisedBackground = nextAdvertise;
