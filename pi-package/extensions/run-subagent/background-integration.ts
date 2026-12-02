@@ -31,6 +31,7 @@ import {
 	extractResultText,
 	runWithBackgroundSupport,
 } from "../../shared/background-tasks/runner";
+import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode";
 import type { AgentOperationResponse } from "./agent-operation-wire";
 import { readCancellationError } from "./cancellation-reason";
 import type {
@@ -236,7 +237,10 @@ export function attachWaitTerminalInput(
 	state.activeUiPromptDepth = 0;
 	state.pendingCtrlBConsume = false;
 	state.inManualShortcutDispatch = false;
-	if (!ctx.hasUI || typeof ctx.ui?.onTerminalInput !== "function") {
+	if (
+		!isInteractiveTuiSession(ctx) ||
+		typeof ctx.ui?.onTerminalInput !== "function"
+	) {
 		return;
 	}
 	state.terminalInputUnsubscribe = ctx.ui.onTerminalInput((data) => {
@@ -346,7 +350,7 @@ export function runQueryWithBackgroundSupport(params: {
 /** Executes a root subagent_wait with immediate, timed, or Ctrl+B detach support. */
 export async function executeRootWaitWithBackground(params: {
 	readonly pi: ExtensionAPI;
-	readonly hasUI: boolean;
+	readonly interactiveTui: boolean;
 	readonly state: WaitUiDetachState;
 	readonly coordinator: SubagentCoordinator;
 	readonly owner: OwnerIdentity;
@@ -357,13 +361,21 @@ export async function executeRootWaitWithBackground(params: {
 	};
 	readonly signal: AbortSignal | undefined;
 }): Promise<DirectWaitToolResult | AgentOperationResponse> {
-	const { pi, hasUI, state, coordinator, owner, request, execution, signal } =
-		params;
+	const {
+		pi,
+		interactiveTui,
+		state,
+		coordinator,
+		owner,
+		request,
+		execution,
+		signal,
+	} = params;
 	if (signal?.aborted) {
 		throw readCancellationError(signal);
 	}
 	if (
-		!hasUI &&
+		!interactiveTui &&
 		(request.background === true || request.wait_seconds !== undefined)
 	) {
 		throw new Error(
@@ -372,7 +384,7 @@ export async function executeRootWaitWithBackground(params: {
 	}
 	const bgCoordinator = getBackgroundTaskCoordinator(pi);
 	const bgEnabled =
-		hasUI &&
+		interactiveTui &&
 		allowsBackgroundTransition(
 			execution.toolCallId,
 			request.background,

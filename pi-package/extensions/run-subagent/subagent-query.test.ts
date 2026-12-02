@@ -467,6 +467,7 @@ describe("executeSubagentQuery", () => {
 				ctx: {
 					...createContext(),
 					hasUI: true,
+					mode: "tui",
 					signal: undefined,
 				} as unknown as ExtensionContext,
 				toolCallId,

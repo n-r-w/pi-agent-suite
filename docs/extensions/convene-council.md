@@ -100,12 +100,12 @@ Each attempt appends a `child-auth-startup-diagnostic` session entry with the la
 
 ## Background execution
 
-`convene_council` integrates with [background-tools](background-tools.md):
+In interactive root TUI sessions, `convene_council` integrates with [background-tools](background-tools.md):
 
 - By default it waits up to the configured `background-tools` threshold (default `30` seconds, or `tools.convene_council.waitTimeoutSeconds` when overridden) before moving the discussion to the background.
 - When launched with `background: true`, `wait_seconds: 0`, after the wait threshold, or via `Ctrl+B`, the foreground tool call returns a background task handle and preserves `contextFiles`, thinking level, and available tools snapshotted at call entry.
 - Upon completion (or error, where `isError: true` settles as `failed`), `background-tools` delivers a `background-task-result` callback that resumes the session automatically.
-- In child agent processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1`), `convene_council` always runs synchronously without background hints.
+- In child, RPC, print, and JSON sessions, `convene_council` always runs synchronously without background hints.
 
 ## Output
 

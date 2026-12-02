@@ -40,6 +40,7 @@ const FILES_READ_TOOL_NAME = "files_read";
 const TOOL_CONTEXT = {
 	...({} as ExtensionContext),
 	hasUI: true,
+	mode: "tui",
 	tools: [],
 	async executeTool() {
 		throw new Error("Unexpected nested tool call");
@@ -228,6 +229,7 @@ async function runSessionStart(
 	for (const sessionStart of sessionStarts) {
 		await sessionStart.handler({ type: "session_start", reason: "startup" }, {
 			hasUI: true,
+			mode: "tui",
 			sessionManager,
 			ui: {
 				notify(message: string, type?: "info" | "warning" | "error"): void {
@@ -2959,7 +2961,7 @@ describe("mcp-wrapper background integration", () => {
 		]);
 		expect(childPi.messages).toHaveLength(0);
 
-		// Non-interactive root session (hasUI: false) omits background parameters from MCP tool schemas.
+		// RPC omits package background parameters from MCP schemas even when it has UI.
 		const nonUiPi = createExtensionApiFake();
 		getOrCreateBackgroundTaskCoordinator(nonUiPi);
 		await mcpWrapper(nonUiPi, {
@@ -2985,7 +2987,8 @@ describe("mcp-wrapper background integration", () => {
 			(h) => h.eventName === "session_start",
 		)) {
 			await handler.handler({ type: "session_start", reason: "startup" }, {
-				hasUI: false,
+				hasUI: true,
+				mode: "rpc",
 				sessionManager: SessionManager.inMemory(),
 				ui: { notify() {}, setStatus() {} },
 			} as unknown as ExtensionContext);

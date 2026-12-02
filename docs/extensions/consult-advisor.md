@@ -66,9 +66,9 @@ Home-prefixed paths accept `~`, `$HOME`, or `${HOME}`, either alone or followed 
 
 ## Background execution
 
-`consult_advisor` integrates with [background-tools](background-tools.md):
+In interactive root TUI sessions, `consult_advisor` integrates with [background-tools](background-tools.md):
 
 - While waiting in the foreground, it emits an initial progress update.
 - Calling with `background: true` or `wait_seconds: 0`, exceeding the configured wait threshold (`waitTimeoutSeconds` or `tools.consult_advisor.waitTimeoutSeconds`), or pressing `Ctrl+B` returns a background task handle using the thinking level, loaded skill roots, and context files snapshotted at call entry.
 - When the advisor call finishes (or fails with `isError: true`, settling as `failed`), `background-tools` delivers a `background-task-result` callback to resume the session. Aborting via the active `AbortSignal` rejects with `AbortError` in the foreground (or settles background tasks as `aborted` without a post-abort callback when suppressed on `agent_end` / `session_shutdown`).
-- In child agent processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1`), `consult_advisor` executes synchronously without background hints.
+- In child, RPC, print, and JSON sessions, `consult_advisor` executes synchronously without background hints.

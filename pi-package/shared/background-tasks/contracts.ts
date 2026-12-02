@@ -257,7 +257,7 @@ export interface BackgroundTaskCoordinator {
 export interface RunWithBackgroundSupportOptions<T = unknown>
 	extends BackgroundTimerDependencies {
 	readonly pi: ExtensionAPI;
-	readonly ctx: Pick<ExtensionContext, "hasUI" | "signal">;
+	readonly ctx: Pick<ExtensionContext, "hasUI" | "mode" | "signal">;
 	readonly toolCallId: string;
 	readonly toolName: string;
 	readonly label: string;

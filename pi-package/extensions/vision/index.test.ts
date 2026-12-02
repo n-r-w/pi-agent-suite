@@ -86,6 +86,7 @@ function context(model: { readonly input: readonly string[] }) {
 	return {
 		cwd: "/tmp",
 		hasUI: true,
+		mode: "tui" as const,
 		model,
 		ui: {
 			notify(_message: string, _type: string) {
@@ -914,7 +915,7 @@ describe("vision background integration", () => {
 				.join("\n");
 			expect(childRender).not.toContain("press ctrl+b for background");
 
-			// Non-interactive root session (hasUI: false) omits background parameters from schema.
+			// RPC omits package background parameters even when it has a UI context.
 			const nonUiHost = createBackgroundVisionPi();
 			getOrCreateBackgroundTaskCoordinator(nonUiHost.pi);
 			vision(nonUiHost.pi, {
@@ -928,7 +929,7 @@ describe("vision background integration", () => {
 			});
 			await nonUiHost.handlers.get("session_start")?.[0]?.(
 				{} as never,
-				{ ...context({ input: ["text"] }), hasUI: false } as never,
+				{ ...context({ input: ["text"] }), mode: "rpc" } as never,
 			);
 			const nonUiProps = (
 				nonUiHost.tools[0]?.parameters as unknown as {

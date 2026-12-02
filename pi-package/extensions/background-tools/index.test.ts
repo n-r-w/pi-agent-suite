@@ -59,6 +59,7 @@ function createTheme(): Theme {
 
 function createFakeExtensionHost(options?: {
 	readonly hasUI?: boolean;
+	readonly mode?: ExtensionToolContext["mode"];
 	readonly settings?: {
 		readonly shellCommandPrefix?: string;
 		readonly shellPath?: string;
@@ -170,7 +171,7 @@ function createFakeExtensionHost(options?: {
 
 	const ctx = {
 		hasUI: options?.hasUI ?? true,
-		mode: "tui",
+		mode: options?.mode ?? "tui",
 		cwd: process.cwd(),
 		signal: undefined,
 		sessionManager: {
@@ -1210,19 +1211,6 @@ describe("background-tools extension", () => {
 		expect(host.notifications.at(-1)?.message).toContain("No active");
 	});
 
-	test("RPC keeps background_tasks available without sending widget updates", async () => {
-		const host = createFakeExtensionHost();
-		backgroundTools(host.pi, { env: {} });
-		await host.emitLifecycle(
-			"session_start",
-			{ type: "session_start" },
-			{ mode: "rpc" },
-		);
-		expect(host.pi.getActiveTools()).toContain("background_tasks");
-		await host.emitLifecycle("session_shutdown", { type: "session_shutdown" });
-		expect(host.widgetUpdates).toEqual([]);
-	});
-
 	test("background_tasks stop all=true stops background tasks without cancelling active foreground calls", async () => {
 		const host = createFakeExtensionHost({ hasUI: true });
 		let fgAborted = false;
@@ -1302,8 +1290,8 @@ describe("background-tools extension", () => {
 		expect(fgRes.isError).toBeUndefined();
 	});
 
-	test("excludes background_tasks from active tools and rejects explicit background calls in non-interactive mode (hasUI: false)", async () => {
-		const host = createFakeExtensionHost({ hasUI: false });
+	test("excludes background_tasks and rejects background calls in RPC even when it has UI", async () => {
+		const host = createFakeExtensionHost({ mode: "rpc" });
 		backgroundTools(host.pi, {
 			env: {},
 			bashOperations: {
@@ -1350,5 +1338,8 @@ describe("background-tools extension", () => {
 			host.ctx,
 		);
 		expect(tasksRes.isError).toBe(true);
+
+		await host.emitLifecycle("session_shutdown", { type: "session_shutdown" });
+		expect(host.widgetUpdates).toEqual([]);
 	});
 });

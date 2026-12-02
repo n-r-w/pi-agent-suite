@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Clarified when agents should notify an already running subagent if its task changes.
+
+### Fixed
+
+- RPC sessions now expose `subagent_wait` and keep long-running tool calls in the foreground, so RPC clients can receive the results in the current run. Late subagent feedback is recorded without starting a new run.
+
 ## [2.23.2] - 2026-11-29
 
 ### Added

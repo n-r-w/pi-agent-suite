@@ -15,6 +15,7 @@ import {
 	abortActiveSubagents,
 	listActiveSubagents,
 } from "../../shared/background-tasks/coordinator.ts";
+import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode.ts";
 import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
 
 /** Tool name registered for listing and stopping background tasks and subagents. */
@@ -76,7 +77,7 @@ export function createBackgroundTasksToolDefinition(
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(...args) {
 			const [, rawParams, , , ctx] = args;
-			if (ctx !== undefined && !ctx.hasUI) {
+			if (ctx !== undefined && !isInteractiveTuiSession(ctx)) {
 				return {
 					content: [
 						{

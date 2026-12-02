@@ -72,9 +72,9 @@ If the config file is missing, defaults are used: `enabled` is `false` and `mode
 
 ## Background execution
 
-`describe_image` integrates with [background-tools](background-tools.md):
+In interactive root TUI sessions, `describe_image` integrates with [background-tools](background-tools.md):
 
 - While executing in the foreground, it emits an initial `"Analyzing image..."` update.
 - It transitions to the background on `background: true`, `wait_seconds: 0`, expiration of the configured wait threshold (`waitTimeoutSeconds` or `tools.describe_image.waitTimeoutSeconds`), or `Ctrl+B`.
 - When backgrounded, image loading or vision-model errors (`isError: true`) settle as `failed` callbacks, while caller/task aborts settle as `aborted`.
-- In child agent processes (`PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1`), `describe_image` runs synchronously without background hints.
+- In child, RPC, print, and JSON sessions, `describe_image` runs synchronously without background hints.
