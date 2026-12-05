@@ -2,13 +2,17 @@
 
 ## [Unreleased]
 
+## [2.23.3] - 2026-12-05
+
 ### Changed
 
+- Require Pi 1.8.0. Update Pi before installing this release.
 - Clarified when agents should notify an already running subagent if its task changes.
 
 ### Fixed
 
 - RPC sessions now expose `subagent_wait` and keep long-running tool calls in the foreground, so RPC clients can receive the results in the current run. Late subagent feedback is recorded without starting a new run.
+- Updated the MCP client's locked `cross-spawn` dependency to address vulnerabilities that affect Windows.
 
 ## [2.23.2] - 2026-11-29
 

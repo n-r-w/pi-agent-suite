@@ -119,6 +119,7 @@ test("real Pi loader shares pending callback gating between isolated background-
 				sendMessage(): void {},
 				sendUserMessage(): void {},
 				appendEntry(): void {},
+				appendUsage(): void {},
 				setSessionName(): void {},
 				getSessionName: () => undefined,
 				setLabel(): void {},
