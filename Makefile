@@ -21,7 +21,7 @@ pi-versions:
 # Updates every Pi development package to one explicit version and validates the repository.
 pi-update:
 	@test -n "$(PI_VERSION)" || { \
-		echo "Usage: make pi-update PI_VERSION=0.80.6"; \
+		echo "Usage: make pi-update PI_VERSION=1.9.0"; \
 		exit 1; \
 	}
 	@set -e; for package in $(PI_PACKAGES); do \

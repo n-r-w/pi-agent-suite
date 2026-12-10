@@ -1,6 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [2.23.4] - 2026-12-10
+
+### Changed
+
+- Require Pi 1.9.0. Update Pi before installing this version.
+- Preserve Pi's codemode and MCP discovery information alongside Suite's custom system prompt, so agents can find available tool namespaces.
 
 ## [2.23.3] - 2026-12-05
 

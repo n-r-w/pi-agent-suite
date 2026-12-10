@@ -1,5 +1,8 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import {
+	getCurrentSystemMessage,
+	getSystemMessageText,
+} from "@earendil-works/pi-ai";
 import type {
 	BeforeAgentStartEvent,
 	ExtensionAPI,
@@ -8,6 +11,7 @@ import type {
 
 /** Native storage section for the completed package-rendered prompt. */
 const PACKAGE_SECTION = "agent_suite";
+const DISCOVERY_SECTIONS = ["codemode", "mcp_servers"] as const;
 /** Cross-extension lookup channel for independently loaded module instances. */
 const REQUEST_CHANNEL = "pi-harness:prompt-composition:request";
 /** Shared boundary and its extension-runtime lifecycle state. */
@@ -42,13 +46,16 @@ export class PromptComposition {
 
 	/** Returns the effective rendered prompt used for request-budget estimates. */
 	public getEffectivePrompt(ctx: ExtensionContext): string {
-		const current = getCurrentSystemMessage(
-			ctx.sessionManager.buildSessionProjection().messages,
-		);
+		const messages = ctx.sessionManager.buildSessionProjection().messages;
+		const current = getCurrentSystemMessage(messages);
 		const stored = current?.sections?.[PACKAGE_SECTION];
-		return typeof stored === "string"
-			? unwrapPromptSection(stored)
-			: ctx.getSystemPrompt();
+		if (typeof stored !== "string") {
+			return ctx.getSystemPrompt();
+		}
+		const presented = getCurrentSystemMessage(this.present(messages));
+		return presented
+			? getSystemMessageText(presented)
+			: unwrapPromptSection(stored);
 	}
 
 	/** Projects recorded prompt changes at their original positions and retains tool deltas. */
@@ -67,12 +74,7 @@ export class PromptComposition {
 				}
 			}
 			const stored = nativeSections[PACKAGE_SECTION];
-			const effective =
-				stored === undefined
-					? { ...nativeSections }
-					: {
-							[PACKAGE_SECTION]: unwrapPromptSection(stored),
-						};
+			const effective = presentedSections(nativeSections, stored);
 			if (stored === undefined && !(PACKAGE_SECTION in previous)) {
 				previous = effective;
 				return message;
@@ -86,6 +88,26 @@ export class PromptComposition {
 			};
 		});
 	}
+}
+
+/** Keeps Pi's discovery sections beside the package-rendered prompt. */
+function presentedSections(
+	nativeSections: Record<string, string>,
+	stored: string | undefined,
+): Record<string, string> {
+	if (stored === undefined) {
+		return { ...nativeSections };
+	}
+	const effective: Record<string, string> = {
+		[PACKAGE_SECTION]: unwrapPromptSection(stored),
+	};
+	for (const name of DISCOVERY_SECTIONS) {
+		const value = nativeSections[name];
+		if (value !== undefined) {
+			effective[name] = value;
+		}
+	}
+	return effective;
 }
 
 /** Removes pi's section wrapper and the package's empty-rendering storage newline. */

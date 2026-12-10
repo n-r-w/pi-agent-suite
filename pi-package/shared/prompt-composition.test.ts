@@ -98,6 +98,87 @@ test("keeps historical positions and tool declarations when prompt state changes
 	).toEqual([name]);
 });
 
+test("preserves codemode and MCP discovery through updates and package removal", () => {
+	const { pi } = createPi();
+	const composition = getPromptComposition(pi);
+	const packageSection = "<agent_suite>\n\nsuite\n</agent_suite>";
+	const messages: AgentMessage[] = [
+		{
+			role: "system",
+			content: "",
+			sections: {
+				automatic: "native",
+				codemode: "tools-a",
+				mcp_servers: "servers-a",
+				agent_suite: packageSection,
+			},
+			timestamp: 1,
+		},
+		{
+			role: "system",
+			content: "",
+			sections: { codemode: "tools-b", mcp_servers: null },
+			timestamp: 2,
+		},
+		{
+			role: "system",
+			content: "",
+			sections: { codemode: null },
+			timestamp: 3,
+		},
+		{
+			role: "system",
+			content: "",
+			sections: { agent_suite: null },
+			timestamp: 4,
+		},
+	];
+	const projected = composition.present(messages);
+	const first = projected[0];
+	const second = projected[1];
+	expect(
+		first?.role === "system" ? Object.keys(first.sections ?? {}) : [],
+	).toEqual(["agent_suite", "codemode", "mcp_servers"]);
+	expect(second?.role === "system" ? second.sections : undefined).toEqual({
+		codemode: "tools-b",
+		mcp_servers: null,
+	});
+	expect(
+		projected[2]?.role === "system" ? projected[2].sections : undefined,
+	).toEqual({ codemode: null });
+	expect(
+		Object.keys(getCurrentSystemMessage(projected)?.sections ?? {}).sort(),
+	).toEqual(["automatic"]);
+});
+
+test("effective prompt accounting uses the projected discovery sections", () => {
+	const { pi } = createPi();
+	const composition = getPromptComposition(pi);
+	const messages: AgentMessage[] = [
+		{
+			role: "system",
+			content: "",
+			sections: {
+				agent_suite: "<agent_suite>\n\nsuite\n</agent_suite>",
+				codemode: "tools",
+				mcp_servers: "servers",
+			},
+			timestamp: 1,
+		},
+	];
+	const projected = getCurrentSystemMessage(composition.present(messages));
+	if (!projected) {
+		throw new Error("Missing projected system message");
+	}
+	const ctx = {
+		getSystemPrompt: () => "native",
+		sessionManager: { buildSessionProjection: () => ({ messages }) },
+	} as unknown as Parameters<typeof composition.getEffectivePrompt>[0];
+	expect(composition.getEffectivePrompt(ctx)).toBe(
+		getSystemMessageText(projected),
+	);
+});
+
 test("leaves native prompt presentation unchanged when no contributor replaces it", () => {
 	const { pi } = createPi();
 	const messages: AgentMessage[] = [

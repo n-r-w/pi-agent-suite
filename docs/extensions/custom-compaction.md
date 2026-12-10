@@ -97,6 +97,8 @@ All request and text estimates use `o200k_base`, regardless of model or provider
 
 The prospective main-model request includes the effective system prompt, active tools, candidate compaction summary, retained suffix, main-model response reserve, and safety margin. Existing `context-projection` replacements are replayed for retained-suffix sizing. Generated summary replacements are also reused in the discarded summary range.
 
+When Suite's custom system prompt is active, the effective prompt also includes Pi's current `codemode` and `mcp_servers` discovery sections. Their size is part of the prospective request budget.
+
 The final main-model request must fit its model window and must not be larger than the projected request representation it replaces. When no positive final or intermediate budget exists, custom compaction fails before issuing a model request.
 
 ## Adaptive reduction
