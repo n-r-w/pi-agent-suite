@@ -963,6 +963,56 @@ describe("system-prompt", () => {
 		});
 	});
 
+	test.each([
+		{ template: "Fixture {{ model }}", expectModel: true },
+		{ template: "Fixture", expectModel: false },
+	])("retains Pi's model section according to the selected template ($expectModel)", async ({
+		template,
+		expectModel,
+	}) => {
+		await withIsolatedAgentDir(async ({ suiteDir }) => {
+			// Arrange
+			const templateFile = join(suiteDir, "template.md");
+			await writeFile(templateFile, template);
+			await writeSuiteConfig(suiteDir, { templateFile });
+			const pi = createExtensionApiFake();
+			const { ctx, notifications } = createContextFake();
+			const event = createBeforeAgentStartEvent();
+			systemPrompt(pi);
+			await getRegisteredHandler(pi, "session_start")(
+				{ type: "session_start", reason: "startup" },
+				ctx,
+			);
+
+			// Act
+			await runBeforeAgentStartHandlers(pi, event, ctx);
+			const sections = Object.fromEntries(
+				Object.entries(event.systemPromptOptions.sections ?? {}).map(
+					([name, value]) => [name, `<${name}>\n${value}\n</${name}>`],
+				),
+			);
+			const projected = (await getRegisteredHandler(pi, "context_with_system")(
+				{
+					messages: [
+						{
+							role: "system",
+							content: "",
+							timestamp: 0,
+							sections: { ...sections, model: "fixture" },
+						},
+					],
+				},
+				ctx,
+			)) as { messages: { sections: Record<string, string> }[] };
+
+			// Assert
+			expect(
+				Object.hasOwn(projected.messages[0]?.sections ?? {}, "model"),
+			).toBe(expectModel);
+			expect(notifications).toEqual([]);
+		});
+	});
+
 	test("keeps the original prompt when disabled, invalid, or unreadable", async () => {
 		// Purpose: config/template failures must not replace pi's original system prompt with partial output.
 		// Input and expected output: disabled config returns the original prompt silently; invalid or missing template returns it with a warning.

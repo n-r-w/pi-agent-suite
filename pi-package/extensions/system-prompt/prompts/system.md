@@ -192,3 +192,5 @@ Skills guidelines:
 <tool_guidelines>
 {{toolGuidelines}}
 </tool_guidelines>
+
+{{model}}

@@ -37,6 +37,7 @@ const SUPPORTED_TEMPLATE_VARIABLES = [
 	"contextFiles",
 	"skills",
 	"toolsets",
+	"model",
 ] as const;
 const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"] as const;
 const TEMPLATE_VARIABLE_PATTERN = /{{\s*([^{}]+?)\s*}}/g;
@@ -136,7 +137,11 @@ export default function systemPrompt(pi: ExtensionAPI): void {
 				incomingPrompt.includes(AVAILABLE_SUBAGENTS_PROMPT_OPENING_TAG) &&
 				!systemPrompt.includes(AVAILABLE_SUBAGENTS_PROMPT_OPENING_TAG),
 		});
-		promptComposition.publish(event, systemPrompt);
+		promptComposition.publish(
+			event,
+			systemPrompt,
+			hasTemplateVariable(template, "model"),
+		);
 	});
 }
 
@@ -290,6 +295,8 @@ function buildTemplateValues(
 		contextFiles: formatContextFiles(options),
 		skills: formatSkills(options),
 		toolsets: formatToolsets(toolsets),
+		// Pi sends this section separately so switching models does not replace the template.
+		model: "",
 	};
 }
 
