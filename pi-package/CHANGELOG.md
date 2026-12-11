@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Require Pi 1.9.1. Update Pi before installing this version.
+- The bundled system prompt includes the model that receives each request and follows model switches. Remove `{{model}}` from your own template to omit the model section. Existing custom templates without `{{model}}` still omit it.
+
 ## [2.23.4] - 2026-12-10
 
 ### Changed

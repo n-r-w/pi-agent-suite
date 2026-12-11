@@ -11,6 +11,8 @@ import type {
 
 /** Native storage section for the completed package-rendered prompt. */
 const PACKAGE_SECTION = "agent_suite";
+/** Native storage for a template's decision to omit Pi's model section. */
+const OMIT_MODEL_SECTION = "agent_suite_omit_model";
 const DISCOVERY_SECTIONS = ["codemode", "mcp_servers"] as const;
 /** Cross-extension lookup channel for independently loaded module instances. */
 const REQUEST_CHANNEL = "pi-harness:prompt-composition:request";
@@ -32,16 +34,40 @@ export class PromptComposition {
 		pi.on("session_shutdown", () => markPromptCompositionStale(pi));
 	}
 
-	/** Returns the completed text from earlier contributors in this handler chain. */
+	/** Returns the text for Suite contributors, leaving the model in its own section. */
 	public read(event: BeforeAgentStartEvent): string {
-		const stored = event.systemPromptOptions.sections[PACKAGE_SECTION];
-		return stored === undefined ? event.systemPrompt : stored.slice(1);
+		const options = event.systemPromptOptions;
+		const stored = options.sections[PACKAGE_SECTION];
+		if (stored !== undefined) {
+			return stored.slice(1);
+		}
+		const model = options.model;
+		if (model === undefined) {
+			return event.systemPrompt;
+		}
+		// Pi renders the getter from these options; its native model can change before the request.
+		delete options.model;
+		try {
+			return event.systemPrompt;
+		} finally {
+			options.model = model;
+		}
 	}
 
-	/** Records a contributor's completed rendering without enabling forced projection. */
-	public publish(event: BeforeAgentStartEvent, prompt: string): void {
+	/** Records a rendering and, for Suite templates, whether Pi's model section is wanted. */
+	public publish(
+		event: BeforeAgentStartEvent,
+		prompt: string,
+		templateIncludesModel?: boolean,
+	): void {
+		const sections = event.systemPromptOptions.sections;
 		// Pi omits empty custom sections, so a storage newline also represents an empty rendering.
-		event.systemPromptOptions.sections[PACKAGE_SECTION] = `\n${prompt}`;
+		sections[PACKAGE_SECTION] = `\n${prompt}`;
+		if (templateIncludesModel === false) {
+			sections[OMIT_MODEL_SECTION] = "true";
+		} else if (templateIncludesModel === true) {
+			delete sections[OMIT_MODEL_SECTION];
+		}
 	}
 
 	/** Returns the effective rendered prompt used for request-budget estimates. */
@@ -90,7 +116,7 @@ export class PromptComposition {
 	}
 }
 
-/** Keeps Pi's discovery sections beside the package-rendered prompt. */
+/** Keeps Pi's discovery sections and the allowed model section beside the package prompt. */
 function presentedSections(
 	nativeSections: Record<string, string>,
 	stored: string | undefined,
@@ -106,6 +132,10 @@ function presentedSections(
 		if (value !== undefined) {
 			effective[name] = value;
 		}
+	}
+	const model = nativeSections["model"];
+	if (model !== undefined && nativeSections[OMIT_MODEL_SECTION] === undefined) {
+		effective["model"] = model;
 	}
 	return effective;
 }

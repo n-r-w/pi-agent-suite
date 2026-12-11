@@ -10,13 +10,13 @@ Before preserving a custom prompt, the ready-template handler still reconciles a
 
 ## Prompt history and tool activation
 
-The package records its completed rendering in a native pi prompt section. The shared composition boundary presents that rendering without its storage wrapper and excludes automatic native sections already replaced by the template. It retains Pi's `codemode` and `mcp_servers` discovery sections, including later updates and removals, so agents can find available tool namespaces. A template that omits `{{skills}}`, for example, keeps the automatic skills block out of the outgoing prompt. Pi retains loaded-skill metadata for other extensions.
+The package records its completed rendering in a native pi prompt section. The shared composition boundary presents that rendering without its storage wrapper and excludes automatic native sections already replaced by the template. It retains Pi's `codemode` and `mcp_servers` discovery sections, including later updates and removals, so agents can find available tool namespaces. With a Suite template, the outgoing prompt retains Pi's `model` section only when the selected template contains `{{model}}`. If Suite instead adds contributions to an original Pi prompt, it keeps Pi's own `model` section separate from those contributions. A template that omits `{{skills}}`, for example, keeps the automatic skills block out of the outgoing prompt. Pi retains loaded-skill metadata for other extensions.
 
 The template catalog retains each eligible toolset after activation. When the agent activates the last eligible inactive group, the runtime removes `activate_toolset` from the active tools while retaining the catalog. Pi adds the activated tools' declarations at their recorded conversation positions, and the model calls those tools directly by name.
 
 On OpenAI models with conversation-local tool support, including `openai/gpt-6.1-sol` and `openai-codex/gpt-6.1-sol`, activation and restored tool ordering preserve earlier serialized request items and leading fields. Pi records later prompt changes in history. Other providers and models retain tool functionality but may rebuild the request prefix. After compaction, pi establishes a new cacheable context. Provider cache expiration and cache-billing behavior remain outside this guarantee.
 
-Custom compaction and skill restoration use the same effective prompt, including retained discovery sections, for request-budget estimates. Skill restoration also retains current tool declarations in its estimate.
+Custom compaction and skill restoration use the same effective prompt, including retained native sections, for request-budget estimates. Skill restoration also retains current tool declarations in its estimate.
 
 ## Configuration
 
@@ -56,6 +56,7 @@ Supported variables:
 | `{{cwd}}` | Current working directory with `/` path separators. |
 | `{{toolsets}}` | Eligible deferred toolsets as `<toolsets>` XML, one `<toolset name="…" description="…"/>` per entry. It is empty when none are eligible. Attribute values XML-escape `&`, `<`, `>`, `"`, and `'`. |
 | `{{toolGuidelines}}` | Shared guidance for active, visible tools, followed by global guidance. The formatter renders each nonempty normalized contribution once as a bullet. |
+| `{{model}}` | Pi's separate `model` section with the name, provider, and, when different from the name, ID of the model that receives the request. Pi updates the section when the model changes. The macro selects the section; its position does not move it. The bundled template includes it. Remove it from your own template to omit the section. |
 | `{{appendSystemPrompt}}` | Text passed through pi append-system-prompt inputs. |
 | `{{contextFiles}}` | Loaded context files inside `<project_specific_instructions>` XML-style blocks. |
 | `{{skills}}` | Loaded skills as `<available_skills>` XML when the `read` tool is active, one `<skill>` with `<name>`, `<description>`, and `<location>` per entry. Skills with `disable-model-invocation` are omitted. It is empty when no skill remains. Values XML-escape `&`, `<`, `>`, `"`, and `'`. |
@@ -141,4 +142,6 @@ Project context:
 
 Current date: {{date}}
 Current working directory: {{cwd}}
+
+{{model}}
 ```

@@ -98,7 +98,7 @@ test("keeps historical positions and tool declarations when prompt state changes
 	).toEqual([name]);
 });
 
-test("preserves codemode and MCP discovery through updates and package removal", () => {
+test("keeps Pi's model and discovery section updates independent of Suite text", () => {
 	const { pi } = createPi();
 	const composition = getPromptComposition(pi);
 	const packageSection = "<agent_suite>\n\nsuite\n</agent_suite>";
@@ -110,6 +110,7 @@ test("preserves codemode and MCP discovery through updates and package removal",
 				automatic: "native",
 				codemode: "tools-a",
 				mcp_servers: "servers-a",
+				model: "first-model-section",
 				agent_suite: packageSection,
 			},
 			timestamp: 1,
@@ -117,7 +118,11 @@ test("preserves codemode and MCP discovery through updates and package removal",
 		{
 			role: "system",
 			content: "",
-			sections: { codemode: "tools-b", mcp_servers: null },
+			sections: {
+				codemode: "tools-b",
+				mcp_servers: null,
+				model: "second-model-section",
+			},
 			timestamp: 2,
 		},
 		{
@@ -138,17 +143,41 @@ test("preserves codemode and MCP discovery through updates and package removal",
 	const second = projected[1];
 	expect(
 		first?.role === "system" ? Object.keys(first.sections ?? {}) : [],
-	).toEqual(["agent_suite", "codemode", "mcp_servers"]);
+	).toEqual(["agent_suite", "codemode", "mcp_servers", "model"]);
 	expect(second?.role === "system" ? second.sections : undefined).toEqual({
 		codemode: "tools-b",
 		mcp_servers: null,
+		model: "second-model-section",
 	});
 	expect(
 		projected[2]?.role === "system" ? projected[2].sections : undefined,
 	).toEqual({ codemode: null });
 	expect(
 		Object.keys(getCurrentSystemMessage(projected)?.sections ?? {}).sort(),
-	).toEqual(["automatic"]);
+	).toEqual(["automatic", "model"]);
+});
+
+test("reads the base for Suite contributors without folding in the native model", () => {
+	// Arrange
+	const { pi } = createPi();
+	const composition = getPromptComposition(pi);
+	const model = { id: "fixture", name: "Fixture", provider: "fixture" };
+	const seen: unknown[] = [];
+	const event = {
+		type: "before_agent_start",
+		systemPromptOptions: { sections: {}, model },
+		get systemPrompt() {
+			seen.push(this.systemPromptOptions.model);
+			return "base";
+		},
+	} as BeforeAgentStartEvent;
+
+	// Act
+	composition.read(event);
+
+	// Assert
+	expect(seen).toEqual([undefined]);
+	expect(event.systemPromptOptions.model).toBe(model);
 });
 
 test("effective prompt accounting uses the projected discovery sections", () => {

@@ -37,7 +37,7 @@ make pi-versions
 Update all Pi development packages to one explicit version:
 
 ```bash
-make pi-update PI_VERSION=1.9.0
+make pi-update PI_VERSION=1.9.1
 ```
 
 The update target checks that all four packages provide the requested version, writes exact versions to the root development dependencies and published-package peer dependencies, regenerates the Bun and npm lock files, runs `bun run verify`, and prints the version of the repository-local Pi executable.
@@ -47,7 +47,7 @@ Review the upstream Pi changes and the resulting repository diff before committi
 After the repository passes its checks, update an npm-managed global Pi installation separately when needed:
 
 ```bash
-npm install -g @earendil-works/pi-coding-agent@1.9.0
+npm install -g @earendil-works/pi-coding-agent@1.9.1
 pi --version
 ```
 
