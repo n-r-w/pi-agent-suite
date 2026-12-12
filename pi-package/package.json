@@ -1,6 +1,6 @@
 {
 	"name": "pi-agent-suite",
-	"version": "2.24.0",
+	"version": "2.24.1",
 	"description": "Adds a configurable multi-agent layer to pi, with context management, Codex quota status, a custom footer, and more.",
 	"type": "module",
 	"license": "MIT",
@@ -60,10 +60,10 @@
 		]
 	},
 	"peerDependencies": {
-		"@earendil-works/pi-agent-core": "1.9.1",
-		"@earendil-works/pi-ai": "1.9.1",
-		"@earendil-works/pi-coding-agent": "1.9.1",
-		"@earendil-works/pi-tui": "1.9.1",
+		"@earendil-works/pi-agent-core": "1.10.0",
+		"@earendil-works/pi-ai": "1.10.0",
+		"@earendil-works/pi-coding-agent": "1.10.0",
+		"@earendil-works/pi-tui": "1.10.0",
 		"typebox": "*"
 	},
 	"dependencies": {

@@ -32,7 +32,9 @@ function writeDebugExtension(path: string): void {
 			'    execute: async () => ({ content: [{ type: "text", text: "ok" }] }),',
 			"  });",
 			"  let systemPrompt = '';",
-			'  pi.on("before_agent_start", (event) => {',
+			'  pi.on("before_agent_start", async (event) => {',
+			// Pending servers appear in codemode. The failed fixture belongs in mcp_servers.
+			"    await Promise.allSettled(pi.getPendingNamespaces().map(({ ready }) => ready));",
 			"    systemPrompt = event.systemPrompt;",
 			"  });",
 			'  pi.on("context_with_system", (event) => {',

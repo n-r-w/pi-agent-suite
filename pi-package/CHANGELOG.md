@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.24.1] - 2026-12-12
+
+### Changed
+
+- Require Pi 1.10.0. Update Pi before installing this version.
+- MCP integration tests now wait for connection attempts to finish before checking tool permissions and server discovery. This does not change how agents connect to MCP servers.
+
 ## [2.24.0] - 2026-12-11
 
 ### Changed

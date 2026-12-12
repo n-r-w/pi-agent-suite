@@ -15,7 +15,9 @@ export default function registerNativeMcpProvider(pi: ExtensionAPI): void {
 	const directory = dirname(fileURLToPath(import.meta.url));
 	const code = readFileSync(join(directory, "script.js"), "utf8");
 	let calls = 0;
-	pi.on("before_agent_start", (event) => {
+	// Resource helpers have no server namespace, so codemode cannot wait for them.
+	pi.on("before_agent_start", async (event) => {
+		await Promise.all(pi.getPendingNamespaces().map(({ ready }) => ready));
 		writeFileSync(
 			join(directory, "runtime.json"),
 			JSON.stringify({
