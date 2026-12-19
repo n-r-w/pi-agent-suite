@@ -1,6 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { InvocationLaunchConfiguration } from "./invocation-contracts";
 import {
@@ -8,10 +11,62 @@ import {
 	defaultRuntimeFacts,
 	formatExitFailure,
 	readAssistantText,
+	resolveManagedPiCli,
+	resolveSpawnTarget,
 	terminalObservation,
 	terminateProcess,
 	withTimeout,
 } from "./invocation-process";
+
+/** Builds an isolated fake managed-install layout under one temporary agent directory. */
+function createManagedInstallFixture(options?: {
+	readonly version?: string;
+	readonly skipVersionFile?: boolean;
+	/** Manifest override; omit `bin` entirely with `{}` to test a missing bin field. */
+	readonly manifest?: Record<string, unknown>;
+	readonly cliFile?: string | null;
+	readonly launcher?: boolean;
+}): {
+	readonly agentDir: string;
+	readonly remove: () => void;
+} {
+	const agentDir = join(
+		tmpdir(),
+		`pi-spawn-fixture-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+	);
+	const version = options?.version ?? "1.10.0";
+	const packageDir = join(
+		agentDir,
+		"install",
+		"releases",
+		version,
+		"node_modules",
+		"@earendil-works",
+		"pi-coding-agent",
+	);
+	mkdirSync(join(packageDir, "dist", "bundle"), { recursive: true });
+	if (options?.skipVersionFile !== true) {
+		writeFileSync(join(agentDir, "install", "current-version"), `${version}\n`);
+	}
+	const manifest = options?.manifest ?? { bin: { pi: "dist/bundle/cli.js" } };
+	writeFileSync(join(packageDir, "package.json"), JSON.stringify(manifest));
+	const cliFile =
+		options?.cliFile === undefined ? "dist/bundle/cli.js" : options.cliFile;
+	if (cliFile !== null) {
+		writeFileSync(join(packageDir, cliFile), "// fixture cli\n");
+	}
+	if (options?.launcher === true) {
+		mkdirSync(join(agentDir, "bin"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "bin", "pi-launcher.js"),
+			"// fixture launcher\n",
+		);
+	}
+	return {
+		agentDir,
+		remove: () => rmSync(agentDir, { recursive: true, force: true }),
+	};
+}
 
 /** Creates a child process that exits at a controlled shutdown stage. */
 function createShutdownChild(exitAt: "abort" | "term" | "kill" | "stubborn"): {
@@ -265,6 +320,173 @@ describe("invocation process helpers", () => {
 			timedOut: true,
 			abortWrites: ['{"id":"abort","type":"abort"}\n'],
 			abortSignals: [],
+		});
+	});
+});
+
+/** Env var that redirects getAgentDir(); set per test to point at fixture layouts. */
+const AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
+
+describe("windows spawn target resolution", () => {
+	const originalPlatform = process.platform;
+	let previousAgentDirEnv: string | undefined;
+
+	beforeEach(() => {
+		previousAgentDirEnv = process.env[AGENT_DIR_ENV];
+	});
+
+	afterEach(() => {
+		Object.defineProperty(process, "platform", {
+			configurable: true,
+			value: originalPlatform,
+		});
+		if (previousAgentDirEnv === undefined) {
+			delete process.env[AGENT_DIR_ENV];
+		} else {
+			process.env[AGENT_DIR_ENV] = previousAgentDirEnv;
+		}
+	});
+
+	function useFixture(
+		fixture: ReturnType<typeof createManagedInstallFixture>,
+	): void {
+		process.env[AGENT_DIR_ENV] = fixture.agentDir;
+	}
+
+	test("resolves the managed CLI entry and install root from a valid layout", () => {
+		// Purpose: the Windows launcher chain must be replaceable by a direct CLI entry that keeps IPC.
+		// Input and expected output: a complete fake managed install resolves to its cli.js and install root.
+		// Edge case: none — this is the happy path every managed Windows install follows.
+		// Dependencies: fixture layout only; no real user files or processes.
+		const fixture = createManagedInstallFixture();
+		try {
+			useFixture(fixture);
+			expect(resolveManagedPiCli()).toEqual({
+				cliPath: join(
+					fixture.agentDir,
+					"install",
+					"releases",
+					"1.10.0",
+					"node_modules",
+					"@earendil-works",
+					"pi-coding-agent",
+					"dist",
+					"bundle",
+					"cli.js",
+				),
+				installRoot: join(fixture.agentDir, "install"),
+			});
+		} finally {
+			fixture.remove();
+		}
+	});
+
+	test.each([
+		{ name: "missing version file", fixture: { skipVersionFile: true } },
+		{ name: "traversal version", fixture: { version: "../evil" } },
+		{ name: "missing bin field", fixture: { manifest: {} } },
+		{ name: "missing CLI file", fixture: { cliFile: null } },
+	])("returns undefined for a defective layout: $name", ({ fixture }) => {
+		// Purpose: any layout defect must fall through to the launcher fallback instead of throwing.
+		// Input and expected output: each defective layout resolves to undefined.
+		// Edge case: a traversal version is rejected by the release-version guard, not the filesystem.
+		// Dependencies: fixture layouts only.
+		const created = createManagedInstallFixture(fixture);
+		try {
+			useFixture(created);
+			expect(resolveManagedPiCli()).toBeUndefined();
+		} finally {
+			created.remove();
+		}
+	});
+
+	test("spawns the managed CLI directly with the install root on Windows", () => {
+		// Purpose: the child must be a Node process running the CLI entry so the IPC channel survives.
+		// Input and expected output: win32 + bare "pi" resolves to process.execPath plus cli.js and PI_MANAGED_INSTALL_ROOT source.
+		// Edge case: arguments are preserved after the resolved entry point.
+		// Dependencies: fixture layout and a faked platform; no real spawn happens here.
+		const fixture = createManagedInstallFixture();
+		try {
+			useFixture(fixture);
+			Object.defineProperty(process, "platform", {
+				configurable: true,
+				value: "win32",
+			});
+			expect(resolveSpawnTarget("pi", ["--mode", "rpc"])).toEqual({
+				command: process.execPath,
+				args: [
+					join(
+						fixture.agentDir,
+						"install",
+						"releases",
+						"1.10.0",
+						"node_modules",
+						"@earendil-works",
+						"pi-coding-agent",
+						"dist",
+						"bundle",
+						"cli.js",
+					),
+					"--mode",
+					"rpc",
+				],
+				managedInstallRoot: join(fixture.agentDir, "install"),
+			});
+		} finally {
+			fixture.remove();
+		}
+	});
+
+	test("falls back to the launcher when the managed layout is unusable", () => {
+		// Purpose: an unresolvable install must still avoid ENOENT via the launcher, accepting lost IPC.
+		// Input and expected output: win32 + bare "pi" with only a launcher file resolves to the launcher script.
+		// Edge case: no managedInstallRoot is exported because the launcher derives its own.
+		// Dependencies: fixture layout with a deleted current-version file.
+		const fixture = createManagedInstallFixture({ launcher: true });
+		rmSync(join(fixture.agentDir, "install", "current-version"), {
+			force: true,
+		});
+		try {
+			useFixture(fixture);
+			Object.defineProperty(process, "platform", {
+				configurable: true,
+				value: "win32",
+			});
+			expect(resolveSpawnTarget("pi", ["--version"])).toEqual({
+				command: process.execPath,
+				args: [join(fixture.agentDir, "bin", "pi-launcher.js"), "--version"],
+			});
+		} finally {
+			fixture.remove();
+		}
+	});
+
+	test("passes non-Windows and non-pi commands through unchanged", () => {
+		// Purpose: the resolution must never rewrite Unix launches or unrelated commands.
+		// Input and expected output: an empty-agent-dir win32 launch of "pi" and any launch of another command both return the original pair untouched.
+		// Edge case: the empty agent directory guarantees no managed install or launcher can match on real Windows too.
+		// Dependencies: one empty fixture directory; the platform is faked to win32 so the branch is exercised everywhere.
+		const empty = createManagedInstallFixture({
+			manifest: {},
+			cliFile: null,
+			skipVersionFile: true,
+		});
+		try {
+			useFixture(empty);
+			Object.defineProperty(process, "platform", {
+				configurable: true,
+				value: "win32",
+			});
+			expect(resolveSpawnTarget("pi", ["--version"])).toEqual({
+				command: "pi",
+				args: ["--version"],
+			});
+		} finally {
+			empty.remove();
+		}
+		expect(resolveSpawnTarget("other-cli", ["x"])).toEqual({
+			command: "other-cli",
+			args: ["x"],
 		});
 	});
 });

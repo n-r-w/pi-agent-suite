@@ -1,6 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
 	ChildRpcPromptDecision,
 	ChildRpcRuntimeFacts,
@@ -14,6 +16,8 @@ import type { InvocationLaunchConfiguration } from "./invocation-contracts";
 const ABORT_COMMAND_ID = "abort";
 const ABORT_GRACE_MS = 10_000;
 const TERMINATE_GRACE_MS = 5_000;
+/** Release-version strings safe to use as one path segment. */
+const RELEASE_VERSION_RE = /^[0-9A-Za-z._+-]+$/;
 
 /** Builds a Pi RPC worker command with explicit package and extension loading. */
 export function buildChildArgs(options: {
@@ -56,6 +60,98 @@ export function buildChildArgs(options: {
 	];
 }
 
+/** A resolved child-process launch target, optionally with its managed install root. */
+export interface SpawnTarget {
+	readonly command: string;
+	readonly args: readonly string[];
+	/** Managed pi install root, exported as PI_MANAGED_INSTALL_ROOT like the pi launcher does. */
+	readonly managedInstallRoot?: string;
+}
+
+/**
+ * Resolves the launch target for the bare `pi` command on Windows.
+ *
+ * Node refuses to spawn `.cmd`/`.bat` targets without a shell since the
+ * CVE-2024-27980 hardening (ENOENT), and wrapping in a shell would break the
+ * `ipc` stdio channel. Spawning `pi-launcher.js` with the current Node
+ * executable avoids ENOENT but still loses IPC: the launcher runs the CLI via
+ * `spawnSync(..., { stdio: "inherit" })`, which does not forward the IPC
+ * channel, so the child never sees `process.send` and cannot complete the
+ * `subagents-ready` handshake. The managed CLI entry is therefore resolved
+ * directly and spawned with the current Node executable; the launcher remains
+ * only as a fallback for layouts the resolver cannot recognise.
+ */
+export function resolveSpawnTarget(
+	command: string,
+	args: readonly string[],
+): SpawnTarget {
+	if (process.platform !== "win32" || command !== "pi") {
+		return { command, args };
+	}
+	const managed = resolveManagedPiCli();
+	if (managed !== undefined) {
+		return {
+			command: process.execPath,
+			args: [managed.cliPath, ...args],
+			managedInstallRoot: managed.installRoot,
+		};
+	}
+	const launcher = join(getAgentDir(), "bin", "pi-launcher.js");
+	if (existsSync(launcher)) {
+		return { command: process.execPath, args: [launcher, ...args] };
+	}
+	return { command, args };
+}
+
+/**
+ * Resolves the managed pi CLI bundle entry and its install root, mirroring
+ * what `pi-launcher.js` does while keeping the IPC channel intact. Returns
+ * undefined for any layout defect so callers can fall back.
+ */
+export function resolveManagedPiCli():
+	| { readonly cliPath: string; readonly installRoot: string }
+	| undefined {
+	try {
+		const installRoot = join(getAgentDir(), "install");
+		const currentVersion = readFileSync(
+			join(installRoot, "current-version"),
+			"utf8",
+		).trim();
+		if (
+			!isValidReleaseVersion(currentVersion) ||
+			currentVersion === "." ||
+			currentVersion === ".."
+		) {
+			return undefined;
+		}
+		const packageDir = join(
+			installRoot,
+			"releases",
+			currentVersion,
+			"node_modules",
+			"@earendil-works",
+			"pi-coding-agent",
+		);
+		const manifest = JSON.parse(
+			readFileSync(join(packageDir, "package.json"), "utf8"),
+		) as { readonly bin?: string | { readonly pi?: string } };
+		const binPath =
+			typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.pi;
+		if (binPath === undefined) {
+			return undefined;
+		}
+		const cliPath = join(packageDir, binPath);
+		return existsSync(cliPath) ? { cliPath, installRoot } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Accepts only release-version strings safe to use as one path segment. */
+function isValidReleaseVersion(value: string): boolean {
+	return RELEASE_VERSION_RE.test(value);
+}
+
 /** Spawns the production Node child with separate RPC and IPC channels. */
 export function defaultSpawnProcess(
 	command: string,
@@ -66,9 +162,17 @@ export function defaultSpawnProcess(
 		readonly stdio: ["pipe", "pipe", "pipe", "ipc"];
 	},
 ): ChildProcess {
-	return spawn(command, args, {
+	const target = resolveSpawnTarget(command, args);
+	const env =
+		target.managedInstallRoot === undefined
+			? options.env
+			: {
+					...options.env,
+					PI_MANAGED_INSTALL_ROOT: target.managedInstallRoot,
+				};
+	return spawn(target.command, target.args, {
 		cwd: options.cwd,
-		env: options.env,
+		env,
 		stdio: options.stdio,
 	});
 }

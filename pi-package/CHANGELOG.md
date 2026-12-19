@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Subagent launches on Windows managed installs. Workers are now spawned through the installed pi CLI entry with the current Node executable instead of the bare `pi` command, which Node cannot execute without a shell (ENOENT), and the CLI entry keeps the IPC channel that `pi-launcher.js`'s `spawnSync` chain drops ("worker Pi did not establish Node IPC"). `PI_MANAGED_INSTALL_ROOT` is exported to the child as the launcher does. No user action required; non-Windows launches are unchanged.
+
 ## [2.24.1] - 2026-12-12
 
 ### Changed
