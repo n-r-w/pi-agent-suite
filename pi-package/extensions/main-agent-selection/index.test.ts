@@ -1050,6 +1050,53 @@ describe("main-agent-selection", () => {
 		});
 	});
 
+	// Overlapping idle inputs must both wait for the restrictive choice queued during a run.
+	test("holds overlapping inputs until the queued native policy is applied once", async () => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const { pi, ctx, composition, settle, observing } =
+				await createNativeSelectionFixture(agentDir);
+			await getHandler(pi, "session_start")({ reason: "startup" }, ctx);
+			let idle = false;
+			const context = { ...ctx, isIdle: () => idle };
+			const input = getHandler(pi, "input");
+			await getCommand(pi, "agent").handler("native", context);
+			expect(await input({}, context)).toEqual({ action: "continue" });
+			expect(composition.isToolAllowed("mcp__other__search")).toBe(true);
+
+			// Act
+			idle = true;
+			const admissions: unknown[] = [];
+			const submit = async () => {
+				const result = await input({}, context);
+				admissions.push({
+					result,
+					docs: composition.isToolAllowed("mcp__docs__search"),
+					other: composition.isToolAllowed("mcp__other__search"),
+				});
+			};
+			const first = submit();
+			await observing;
+			const second = submit();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+
+			// Assert
+			try {
+				expect(admissions).toEqual([]);
+			} finally {
+				settle(true);
+				await Promise.all([first, second]);
+			}
+			const restricted = {
+				result: { action: "continue" },
+				docs: true,
+				other: false,
+			};
+			expect(admissions).toEqual([restricted, restricted]);
+			expect(pi.setModelCalls.map((model) => model.id)).toEqual(["native"]);
+		});
+	});
+
 	// An entered model setter finishes before the next commit; its stale continuation is ignored.
 	test("serializes a superseding clear behind an in-flight model setter", async () => {
 		await withIsolatedAgentDir(async (agentDir) => {

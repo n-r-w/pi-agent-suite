@@ -5,6 +5,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	getAgentDir,
+	type InputEventResult,
 } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
@@ -453,14 +454,21 @@ export default function mainAgentSelection(pi: ExtensionAPI): void {
 	});
 
 	registerSelectionEntries(pi, interactive);
-	// Pi can accept editor input before asynchronous session_start handlers settle.
-	pi.on("input", async (_event, ctx) => {
+	pi.on("input", (_event, ctx) => admitInput(ctx));
+
+	/** Rechecks both gates after each queued application because the session or choice may change. */
+	async function admitInput(ctx: MainAgentContext): Promise<InputEventResult> {
 		if (!(await startup.allowInput())) {
 			return { action: "handled" };
 		}
-		await interactive.applyQueued(ctx);
-		return { action: "continue" };
-	});
+		const application = interactive.applyQueued(ctx);
+		if (application === undefined) {
+			return { action: "continue" };
+		}
+		await application;
+		return admitInput(ctx);
+	}
+
 	pi.on("session_start", async (event, ctx) => {
 		interactive.clearQueued();
 		await startup.start(event, ctx);
@@ -519,6 +527,8 @@ interface QueuedSelection {
 class InteractiveSelection {
 	/** Latest valid choice while Pi is busy. */
 	private pending: QueuedSelection | undefined;
+	/** Application shared by inputs admitted while the queued choice is being resolved. */
+	private queuedApplication: Promise<void> | undefined;
 
 	/** Uses the runtime's shared attempt and commit ordering. */
 	constructor(
@@ -526,16 +536,32 @@ class InteractiveSelection {
 		private readonly operations: SelectionOperations,
 	) {}
 
-	/** Discards choices belonging to a replaced or closed session. */
+	/** Discards choices belonging to a replaced or closed session; the lifecycle aborts the attempt. */
 	clearQueued(): void {
 		this.pending = undefined;
+		this.queuedApplication = undefined;
 	}
 
-	/** Applies the latest queued choice before the next idle input. */
-	async applyQueued(ctx: MainAgentContext): Promise<void> {
-		if (ctx.isIdle() && this.pending !== undefined) {
-			await this.select(this.pending.agent, ctx, this.pending.warnings);
+	/** Joins an application already in flight or starts one for the next idle input. */
+	applyQueued(ctx: MainAgentContext): Promise<void> | undefined {
+		if (this.queuedApplication !== undefined) {
+			return this.queuedApplication;
 		}
+		const pending = this.pending;
+		if (pending === undefined || !ctx.isIdle()) {
+			return undefined;
+		}
+		const application = this.select(
+			pending.agent,
+			ctx,
+			pending.warnings,
+		).finally(() => {
+			if (this.queuedApplication === application) {
+				this.queuedApplication = undefined;
+			}
+		});
+		this.queuedApplication = application;
+		return application;
 	}
 
 	/** Opens the selector without replacing an earlier valid choice until the user picks one. */
@@ -583,7 +609,7 @@ class InteractiveSelection {
 			this.queue(ctx, prepared);
 			return;
 		}
-		this.clearQueued();
+		this.pending = undefined;
 		const patterns = agent?.tools;
 		const initial = classifyMainAgentTools(this.pi, patterns);
 		const tools =
