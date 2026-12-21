@@ -386,7 +386,8 @@ describe("launched subagent", () => {
 			name: "a tool pattern matches no tool",
 			files: () =>
 				writeAgent("Worker", ["type: subagent", "tools:", "  - nope"]),
-			issue: "nope",
+			issue: () =>
+				`[subagents] --subagent Worker (${join(suite.path, "agent-selection", "agents", "Worker.md")}): tool pattern nope did not match any available tool`,
 		},
 		{
 			name: "a workflow name is unknown",
@@ -402,14 +403,17 @@ describe("launched subagent", () => {
 		// Input and expected output: stderr names the cause, the gate reports a failure, one shutdown is requested, no slot, and no model or thinking call.
 		// Edge case: Pi mode rpc has a UI, and the reason still reaches stderr, not only a notification.
 		// Dependencies: isolated registry, the gate, and process stderr.
+		// Arrange
 		files();
 		const pi = createLaunchedPi("Worker");
 		const ctx = createContext(directory.path);
 		const gate = createGate();
 
+		// Act
 		const stderr = await applyWithStderr(pi, ctx, gate);
 
-		expect(stderr).toContain(issue);
+		// Assert
+		expect(stderr).toContain(typeof issue === "function" ? issue() : issue);
 		expect(gate.failed).toBe(true);
 		expect(ctx.shutdowns).toHaveLength(1);
 		expect(

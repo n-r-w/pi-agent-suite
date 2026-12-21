@@ -40,8 +40,12 @@ import {
 import { Check } from "typebox/value";
 import { createPersistedSession } from "../../../test/support/persisted-session";
 import { runPromptHandlers } from "../../../test/support/prompt-handlers";
+import { createTempDir } from "../../../test/support/temp-dir";
 import type { AgentDefinition } from "../../shared/agent-registry";
-import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
+import {
+	getAgentRuntimeComposition,
+	SELECTED_AGENT_CONTRIBUTION_CHANGE_EVENT,
+} from "../../shared/agent-runtime-composition";
 import { DEFAULT_BACKGROUND_TASKS_CONFIG } from "../../shared/background-tasks/config";
 import {
 	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
@@ -54,6 +58,7 @@ import {
 } from "../../shared/child-agent-environment";
 import { getKnowledgeHierarchyClient } from "../../shared/knowledge-runtime";
 import {
+	SUBAGENT_AGENT_FILE_ENV,
 	SUBAGENT_OWNER_SESSION_ENV,
 	SUBAGENT_RUNTIME_LEASE_ENV,
 } from "../../shared/subagent-environment";
@@ -81,6 +86,7 @@ import type { ManagementScreen } from "./management-screen/screen";
 import { SessionStore, SUBAGENT_JOURNAL_CUSTOM_TYPE } from "./persistence";
 import { projectionStableKey } from "./projection";
 import { RuntimeFailureRecoveryTracker } from "./runtime-recovery-tracker";
+import { parseWireMessage } from "./runtime-wire";
 import { SessionCatalog } from "./session-catalog";
 import { SessionSnapshotLoader } from "./session-snapshot-loader";
 import { createToolPresentationRegistry } from "./tool-rendering";
@@ -4129,6 +4135,275 @@ describe("subagents entry with a launched subagent", () => {
 		await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
 	});
 
+	/** Simulates the parent IPC boundary and restores process state after a worker case. */
+	function connectStartupWorker(file: string, pattern: string) {
+		const env = {
+			[AGENT_ID_ENV]: "Worker",
+			[SUBAGENT_AGENT_FILE_ENV]: file,
+			[TOOL_PATTERNS_ENV]: JSON.stringify([pattern]),
+			[SUBAGENT_RUNTIME_LEASE_ENV]: "worker-startup-lease",
+			[SUBAGENT_OWNER_SESSION_ENV]: "owner-pi",
+		};
+		const previousEnv = Object.keys(env).map(
+			(key) => [key, process.env[key]] as const,
+		);
+		Object.assign(process.env, env);
+		const previousSend = process.send;
+		const previousConnected = Object.getOwnPropertyDescriptor(
+			process,
+			"connected",
+		);
+		const originalListeners = process.listeners("message");
+		const readyMessages: unknown[] = [];
+		Object.defineProperty(process, "connected", {
+			configurable: true,
+			value: true,
+		});
+		Reflect.set(
+			process,
+			"send",
+			(raw: unknown, callback: (error: null) => void) => {
+				const message = parseWireMessage(raw);
+				if (message?.kind === "subagents-ready") {
+					readyMessages.push(message);
+				}
+				if (
+					message?.kind === "subagents-request" &&
+					message.request.operation === "owner_stopping"
+				) {
+					const { requestId, runtimeLeaseId } = message.request;
+					process.emit("message", {
+						kind: "subagents-response",
+						source: "root",
+						requestId,
+						runtimeLeaseId,
+						succeeded: true,
+						result: { acknowledged: true },
+					});
+				}
+				callback(null);
+				return true;
+			},
+		);
+		return {
+			readyMessages,
+			restore: () => {
+				for (const listener of process.listeners("message")) {
+					if (!originalListeners.includes(listener)) {
+						process.removeListener("message", listener);
+					}
+				}
+				Reflect.set(process, "send", previousSend);
+				if (previousConnected === undefined) {
+					Reflect.deleteProperty(process, "connected");
+				} else {
+					Object.defineProperty(process, "connected", previousConnected);
+				}
+				for (const [key, value] of previousEnv) {
+					restoreEnvironment(key, value);
+				}
+			},
+		};
+	}
+
+	test.each(
+		(["standalone", "worker"] as const).flatMap((surface) =>
+			(
+				["ready", "missing", "timed_out", "cancelled", "superseded"] as const
+			).map((outcome) => [surface, outcome] as const),
+		),
+	)("settles a staged %s MCP launch as %s", async (surface, outcome) => {
+		// MCP validation must finish before session initialization, IPC readiness, or input release.
+		// Arrange
+		const fixture = createTempDir("subagent-native-startup-");
+		const file = join(fixture.path, "agent-selection", "agents", "Worker.md");
+		mkdirSync(join(file, ".."), { recursive: true });
+		writeFileSync(
+			file,
+			"---\ndescription: Worker\ntype: subagent\nmodel: { id: openai/test-model, thinking: low }\ntools: [mcp__docs__search]\n---\nWorker",
+		);
+		process.env[SUITE_DIR_ENV] = fixture.path;
+		const toolName = "mcp__docs__search";
+		const worker =
+			surface === "worker" ? connectStartupWorker(file, toolName) : undefined;
+		const pi =
+			worker === undefined
+				? createPiFake({ flags: new Map([["subagent", "Worker"]]) })
+				: createPiFake();
+		const pending = Promise.withResolvers<void>();
+		const originalCatalog = pi.getAllTools;
+		let connected = false;
+		let shutdowns = 0;
+		let thinking = "medium";
+		Object.assign(pi, {
+			getThinkingLevel: () => thinking,
+			setThinkingLevel: (level: string) => {
+				thinking = level;
+			},
+			getAllTools: () =>
+				connected
+					? [...originalCatalog(), { name: toolName }]
+					: originalCatalog(),
+			getCommands: () => [{ sourceInfo: { path: "builtin:mcp" } }],
+			getMcpServers: () => [],
+			getPendingNamespaces: () => [
+				{ namespace: { name: "mcp__docs" }, ready: pending.promise },
+			],
+		});
+		const ctx = createContext(fixture.path, [], {
+			model: TEST_MODEL,
+			shutdown: () => {
+				shutdowns++;
+			},
+		});
+		Object.assign(ctx, { isProjectTrusted: () => false });
+		const auth = spyOn(ctx.modelRegistry, "getProviderAuth");
+		const runtime = spyOn(ctx.sessionManager, "getSessionFile");
+		const stderr = spyOn(process.stderr, "write").mockImplementation(
+			() => true,
+		);
+		const timer = spyOn(globalThis, "setTimeout");
+		const readinessDeadline = () =>
+			timer.mock.calls.find(([, delay]) => delay === 10_000)?.[0];
+		const exitTarget: ExitTarget = {
+			exitCode: undefined,
+			once: () => undefined,
+		};
+		try {
+			// Act
+			await subagents(pi, { exitTarget });
+			await pi.emit("session_start", { type: "session_start" }, ctx);
+			const composition = getAgentRuntimeComposition(pi);
+			const decision = composition.getPendingStartupDecision();
+			const allowedAtSelection: boolean[] = [];
+			pi.events.on(SELECTED_AGENT_CONTRIBUTION_CHANGE_EVENT, () => {
+				allowedAtSelection.push(composition.isToolAllowed(toolName));
+			});
+			let inputReleased = false;
+			let promptReleased = false;
+			const prompt = pi
+				.emit(
+					"before_agent_start",
+					{
+						systemPrompt: "Base",
+						systemPromptOptions: { sections: {} },
+					},
+					ctx,
+				)
+				.then(() => {
+					promptReleased = true;
+				});
+			const input = pi.emit("input", { text: "task" }, ctx).then((result) => {
+				inputReleased = true;
+				return result;
+			});
+			await Promise.resolve();
+			// Assert the stage is closed before discovery begins.
+			expect(decision).toBeDefined();
+			expect(inputReleased).toBe(false);
+			expect(promptReleased).toBe(false);
+			expect(worker?.readyMessages.length ?? 0).toBe(0);
+			expect(readinessDeadline()).toBeUndefined();
+			expect(composition.isToolAllowed("subagent_start")).toBe(false);
+			expect(auth).not.toHaveBeenCalled();
+			expect(runtime).not.toHaveBeenCalled();
+			expect(thinking).toBe("medium");
+
+			// Act on the discovery hook with a controlled namespace and deadline.
+			if (outcome === "missing") {
+				Object.assign(pi, { getCommands: () => [] });
+			}
+			const discovery = pi.emit(
+				"resources_discover",
+				{ type: "resources_discover" },
+				ctx,
+			);
+			if (outcome === "ready") {
+				connected = true;
+				pending.resolve();
+			} else if (outcome === "timed_out") {
+				const expire = readinessDeadline();
+				if (typeof expire !== "function") {
+					throw new Error("native MCP readiness did not start its deadline");
+				}
+				expire();
+			} else if (outcome === "cancelled") {
+				await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			} else if (outcome === "superseded") {
+				await pi.emit(
+					"session_start",
+					{ type: "session_start", reason: "new" },
+					ctx,
+				);
+				expect(composition.getPendingStartupDecision()).not.toBe(decision);
+				connected = true;
+				pending.resolve();
+			}
+			// Assert the decision, gate, and runtime agree on the result.
+			const fatal = outcome === "missing" || outcome === "timed_out";
+			const issue =
+				outcome === "timed_out"
+					? `timed out waiting for native MCP tools matching ${toolName}`
+					: `tool pattern ${toolName} did not match any available tool`;
+			if (worker !== undefined && fatal) {
+				await expect(discovery).rejects.toThrow(
+					`agent Worker (${file}): ${issue}`,
+				);
+			} else {
+				await discovery;
+			}
+			if (outcome === "superseded") {
+				// The successor has not discovered resources; old discovery must not initialize it.
+				expect(runtime).not.toHaveBeenCalled();
+				expect(worker?.readyMessages.length ?? 0).toBe(0);
+				await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			}
+			await prompt;
+			const settledOutcome = outcome === "ready" ? "ready" : "cancelled";
+			expect(await decision).toEqual({
+				status: fatal ? "fatal" : settledOutcome,
+			});
+			const standaloneFailure = worker === undefined && fatal;
+			expect(await input).toEqual(
+				standaloneFailure ? [{ action: "handled" }] : [undefined],
+			);
+			expect(shutdowns).toBe(standaloneFailure ? 1 : 0);
+			expect(allowedAtSelection).toEqual(
+				worker === undefined && outcome === "ready" ? [true] : [],
+			);
+			expect(thinking).toBe(
+				worker === undefined && outcome === "ready" ? "low" : "medium",
+			);
+			if (worker !== undefined) {
+				expect(auth).not.toHaveBeenCalled();
+				expect(worker.readyMessages).toHaveLength(outcome === "ready" ? 1 : 0);
+				expect(composition.isToolAllowed(toolName)).toBe(outcome === "ready");
+			} else if (outcome === "ready") {
+				expect(auth).toHaveBeenCalledTimes(1);
+				expect(runtime).toHaveBeenCalled();
+				expect(composition.getSelectedAgentContribution()).toMatchObject({
+					tools: [toolName],
+					toolPatterns: [toolName],
+				});
+			} else {
+				expect(auth).not.toHaveBeenCalled();
+				expect(runtime).not.toHaveBeenCalled();
+				if (fatal) {
+					expect(stderr.mock.calls.flat().join("")).toContain(
+						`[subagents] --subagent Worker (${file}): ${issue}`,
+					);
+				}
+			}
+		} finally {
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			timer.mockRestore();
+			stderr.mockRestore();
+			worker?.restore();
+			process.env[SUITE_DIR_ENV] = suiteDir;
+			fixture.remove();
+		}
+	});
+
 	test("leaves the selected-agent slot empty without the flag", async () => {
 		// Purpose: processes without --subagent keep their behavior.
 		// Input and expected output: no flag value leaves the slot empty and reports no launch.
@@ -4210,11 +4485,16 @@ describe("subagents entry with a failed launch", () => {
 		// Input and expected output: an unknown ID writes the reason to stderr, requests one shutdown, marks a nonzero exit, and handles the input.
 		// Edge case: the input handler of a failed launch answers each later input the same way.
 		// Dependencies: suite agent registry, the gate, process stderr, and the exit target.
+		// Arrange
 		const launch = await startLaunch({
 			flags: new Map([["subagent", "Missing"]]),
 		});
+		const runtime = spyOn(launch.ctx.sessionManager, "getSessionFile");
+		// Act
 		await launch.start();
 
+		// Assert
+		expect(runtime).not.toHaveBeenCalled();
 		expect(await launch.input()).toEqual([{ action: "handled" }]);
 		expect(await launch.input()).toEqual([{ action: "handled" }]);
 		expect(launch.stderrText()).toContain("Missing");

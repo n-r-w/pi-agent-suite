@@ -95,13 +95,20 @@ describe("invocation process helpers", () => {
 			modelId: "openai/test-model",
 			provider: "openai",
 			thinking: "off",
+			toolCliArgs: [
+				"--tools",
+				"read,mcp__docs__*",
+				"--exclude-tools",
+				"tool_search",
+			],
 			depth: 1,
 			providerConfigured: true,
 			checkParentAuth: async () => ({ ok: true }),
 			runtimeFacts: defaultRuntimeFacts(),
 		};
 
-		expect({
+		// Act
+		const args = {
 			created: buildChildArgs({
 				packagePath: "/package",
 				extensionArgs: [],
@@ -115,7 +122,7 @@ describe("invocation process helpers", () => {
 				childPiSessionId: "ignored-id",
 				childSessionDir: "/sessions",
 				childSessionFile: "/sessions/child.jsonl",
-				launch,
+				launch: { ...launch, toolCliArgs: ["--no-mcp"] },
 			}),
 			promptFree: buildChildArgs({
 				packagePath: "/package",
@@ -123,7 +130,9 @@ describe("invocation process helpers", () => {
 				childPiSessionId: "child-id",
 				childSessionDir: "/sessions",
 			}),
-		}).toEqual({
+		};
+		// Assert
+		expect(args).toEqual({
 			created: [
 				"--mode",
 				"rpc",
@@ -133,6 +142,10 @@ describe("invocation process helpers", () => {
 				"/sessions",
 				"--session-id",
 				"child-id",
+				"--tools",
+				"read,mcp__docs__*",
+				"--exclude-tools",
+				"tool_search",
 				"--model",
 				"openai/test-model",
 				"--thinking",
@@ -147,6 +160,7 @@ describe("invocation process helpers", () => {
 				"/sessions",
 				"--session",
 				"/sessions/child.jsonl",
+				"--no-mcp",
 				"--model",
 				"openai/test-model",
 				"--thinking",

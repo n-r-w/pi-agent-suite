@@ -16,8 +16,9 @@ import {
 } from "../../shared/agent-runtime-composition";
 import { writeRuntimeDiagnostic } from "../../shared/agent-runtime-diagnostics";
 import { resolveThinkingLevel } from "../../shared/model-settings";
+import { buildWorkerNativeMcpCliArgs } from "../../shared/pi-native-mcp-cli";
 import type { ReasoningLevel } from "../../shared/reasoning-levels";
-import { resolveToolPolicy } from "../../shared/tool-policy";
+import { formatAgentToolPolicyIssue } from "../../shared/tool-policy";
 import { resolveWorkflowPolicy } from "../../shared/workflow-policy";
 import { resolveModelSettingsWithAliasesSync } from "../model-aliases/config";
 import {
@@ -28,7 +29,11 @@ import {
 import { renderDescriptionSections } from "./description-sections";
 import type { OwnerIdentity } from "./domain";
 import { readCurrentDepth } from "./entry-config";
-import { readSubagentAgentId, readSubagentToolPatterns } from "./environment";
+import {
+	readSubagentAgentFile,
+	readSubagentAgentId,
+	readSubagentToolPatterns,
+} from "./environment";
 import {
 	type InvocationLaunchConfiguration,
 	InvocationStartError,
@@ -36,7 +41,9 @@ import {
 } from "./invocation-contracts";
 import type { InvocationSupervisor } from "./invocation-supervisor";
 import type { SessionCatalogQuery } from "./session-catalog";
+import { classifyCurrentToolPolicy } from "./startup-tool-policy";
 
+/** Tool family governed by the delegation depth limit. */
 const SUBAGENT_TOOL_NAME_SET = new Set<string>(SUBAGENT_TOOL_NAMES);
 /** Delimits shared Subagents rules inside composed system prompts. */
 const SUBAGENT_TOOLS_GUIDELINES_MARKER = "<subagent_tools_guidelines>";
@@ -67,6 +74,13 @@ export async function resolveLaunchConfiguration(
 	if (workflows.kind === "error") {
 		throw new InvocationStartError("start_failed", workflows.issue);
 	}
+	const cliArgs = buildWorkerNativeMcpCliArgs(agent.tools);
+	if (!cliArgs.ok) {
+		throw new InvocationStartError(
+			"start_failed",
+			formatAgentToolPolicyIssue(agent.id, agent.filePath, cliArgs.issue),
+		);
+	}
 	const resolvedModel = resolveAgentModel(agent, ctx);
 	const model = resolvedModel.model;
 	// Model registration and credential resolution are separate facts during OAuth file contention.
@@ -84,6 +98,9 @@ export async function resolveLaunchConfiguration(
 			model,
 			resolvedModel.thinking ?? pi.getThinkingLevel(),
 		),
+		...(agent.filePath === undefined ? {} : { agentFilePath: agent.filePath }),
+		nativeMcpDisabled: cliArgs.nativeMcpDisabled,
+		toolCliArgs: cliArgs.args,
 		...(agent.tools === undefined ? {} : { toolPatterns: agent.tools }),
 		...(workflows.policy === undefined
 			? {}
@@ -176,14 +193,11 @@ export function publishPromptContribution(
 				),
 			}),
 	});
-	composition.setRestrictiveToolFilter("subagent-depth", (toolNames) =>
-		filterSubagentTools({
-			toolNames,
-			sessionAgent: composition.getSelectedAgentContribution()?.agent,
-			depth: readProcessDepth(pi),
-			maxDepth,
-			hideWaitTool: shouldHideWaitTool?.() ?? false,
-		}),
+	composition.setRestrictiveToolPredicate(
+		"subagent-depth",
+		(name) =>
+			!(SUBAGENT_TOOL_NAME_SET.has(name) && readProcessDepth(pi) >= maxDepth) &&
+			!(name === "subagent_wait" && shouldHideWaitTool?.()),
 	);
 }
 
@@ -353,57 +367,55 @@ function buildSubagentsPrompt(
 	return promptParts.join("\n\n");
 }
 
-interface FilterSubagentToolsOptions {
-	readonly toolNames: readonly string[];
-	readonly sessionAgent: SelectedAgentRuntimeInfo | undefined;
-	readonly depth: number;
-	readonly maxDepth: number;
-	readonly hideWaitTool: boolean;
+/** Transported agent identity and full policy for a worker waiting on MCP discovery. */
+export interface PendingChildToolPolicy {
+	/** Agent ID chosen by the parent. */
+	readonly agentId: string;
+	/** Path of the specific definition selected by the parent. */
+	readonly filePath: string | undefined;
+	/** Original patterns, including those already satisfied during session start. */
+	readonly patterns: readonly string[];
 }
 
-/** Filters all subagent tools through depth, interactive-root visibility, and selected-agent policy. */
-function filterSubagentTools(
-	options: FilterSubagentToolsOptions,
-): readonly string[] {
-	const { toolNames, sessionAgent, depth, maxDepth, hideWaitTool } = options;
-	const depthFiltered =
-		depth >= maxDepth
-			? toolNames.filter((name) => !SUBAGENT_TOOL_NAME_SET.has(name))
-			: toolNames;
-	const waitFiltered = hideWaitTool
-		? depthFiltered.filter((name) => name !== "subagent_wait")
-		: depthFiltered;
-	if (sessionAgent?.tools === undefined) {
-		return waitFiltered;
-	}
-	return waitFiltered.filter(
-		(name) =>
-			!SUBAGENT_TOOL_NAME_SET.has(name) || sessionAgent.tools?.includes(name),
-	);
+/** Applies a resolved child policy; empty names and patterns deny all tools. */
+export function setChildToolPolicy(
+	pi: ExtensionAPI,
+	names: readonly string[],
+	patterns: readonly string[],
+): void {
+	const composition = getAgentRuntimeComposition(pi);
+	composition.setRestrictiveToolNames("child-policy", names);
+	composition.setRestrictiveToolPatterns("child-policy", patterns);
 }
 
-/** Applies the independently transported child tool policy to final active tools. */
-export function applyChildToolPolicy(pi: ExtensionAPI): void {
+/** Applies the transported policy immediately or stages an unresolved native MCP policy. */
+export function applyChildToolPolicy(
+	pi: ExtensionAPI,
+): PendingChildToolPolicy | undefined {
+	const agentId = readSubagentAgentId() ?? "<unknown>";
+	const filePath = readSubagentAgentFile();
 	const policy = readSubagentToolPatterns();
 	if ("issue" in policy) {
-		getAgentRuntimeComposition(pi).setRestrictiveToolNames("child-policy", []);
-		throw new Error(policy.issue);
+		setChildToolPolicy(pi, [], []);
+		throw new Error(
+			formatAgentToolPolicyIssue(agentId, filePath, policy.issue),
+		);
 	}
 	if (policy.patterns === undefined) {
-		return;
+		return undefined;
 	}
-	const result = resolveToolPolicy(
-		policy.patterns,
-		pi.getAllTools().map((tool) => tool.name),
-	);
-	if ("issue" in result) {
-		getAgentRuntimeComposition(pi).setRestrictiveToolNames("child-policy", []);
-		throw new Error(result.issue);
+
+	const result = classifyCurrentToolPolicy(pi, policy.patterns);
+	if (result.kind === "matched") {
+		setChildToolPolicy(pi, result.tools, policy.patterns);
+		return undefined;
 	}
-	getAgentRuntimeComposition(pi).setRestrictiveToolNames(
-		"child-policy",
-		result.tools,
-	);
+
+	setChildToolPolicy(pi, [], []);
+	if (result.kind === "needs_native_mcp") {
+		return { agentId, filePath, patterns: policy.patterns };
+	}
+	throw new Error(formatAgentToolPolicyIssue(agentId, filePath, result.issue));
 }
 
 /** Loads only definitions that can act as callable subagents. */

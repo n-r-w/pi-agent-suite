@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
@@ -16,6 +16,7 @@ import {
 	type ExtensionContext,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { createTempDir } from "../../../test/support/temp-dir";
 import type { AgentDefinition } from "../../shared/agent-registry";
 import type { ChildAuthStartupAttemptRecord } from "../../shared/child-auth-startup";
 import {
@@ -1166,19 +1167,43 @@ describe("InvocationSupervisor", () => {
 		});
 	});
 
-	test("returns a child extension error before IPC readiness", async () => {
-		// Purpose: Pi startup errors emitted through RPC stdout must reach the existing Error field without waiting for the readiness timeout.
-		// Input and expected output: the obsolete run_subagent tool pattern rejects with Pi's exact extension error text.
-		// Edge case: the child process remains alive after reporting the extension error.
-		// Dependencies: bounded RPC parsing, startup failure ownership, and controlled process teardown.
+	test.each([
+		[false, false],
+		[true, false],
+		[true, true],
+	])("handles startup errors with --no-mcp=%s and IPC ready=%s", async (disabled, ready) => {
+		// Only MCP registration errors are suppressed when native MCP was deliberately disabled.
+		// Arrange
 		const child = createChildProcess();
+		const provenance = ready ? "" : " (/tmp/Worker.md)";
+		const agentIssue = `agent SubAgentAnalystMiddle${provenance}: tool pattern run_subagent did not match any available tool`;
 		const harness = createSupervisorHarness(
 			[child],
 			[],
 			undefined,
 			undefined,
-			false,
+			ready,
+			{
+				resolveLaunch: async () => ({
+					cwd: "/tmp",
+					modelId: "openai/test-model",
+					provider: "openai",
+					thinking: "off",
+					depth: 1,
+					providerConfigured: true,
+					checkParentAuth: async () => ({ ok: true }),
+					runtimeFacts: {
+						modelProvider: "openai",
+						modelId: "test-model",
+						contextWindow: 100,
+					},
+					...(ready ? {} : { agentFilePath: "/tmp/Worker.md" }),
+					nativeMcpDisabled: disabled,
+				}),
+			},
 		);
+		// Act
+		const controller = new AbortController();
 		const pending = harness.supervisor
 			.start({
 				owner: {
@@ -1189,22 +1214,35 @@ describe("InvocationSupervisor", () => {
 				agentId: "SubAgentAnalystMiddle",
 				taskName: "Startup extension error",
 				prompt: "return OK",
+				signal: controller.signal,
 			})
 			.then(
 				() => "accepted",
 				(error: unknown) =>
 					error instanceof Error ? error.message : String(error),
 			);
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		if (ready) {
+			await waitForWriteCount(child, 1);
+		} else {
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
 		child.stdout?.emit(
 			"data",
 			Buffer.from(
-				`${JSON.stringify({
-					type: "extension_error",
-					extensionPath: "/tmp/run-subagent/index.ts",
-					event: "session_start",
-					error: "tool pattern run_subagent did not match any available tool",
-				})}\n`,
+				[
+					{
+						type: "extension_error",
+						event: "register_mcp_server",
+						error: "no MCP registration handler",
+					},
+					{
+						type: "extension_error",
+						event: ready ? "session_start" : "resources_discover",
+						error: agentIssue,
+					},
+				]
+					.map((event) => `${JSON.stringify(event)}\n`)
+					.join(""),
 			),
 		);
 		const outcome = await Promise.race([
@@ -1214,14 +1252,99 @@ describe("InvocationSupervisor", () => {
 			),
 		]);
 		if (outcome === "still pending") {
-			child.emit("disconnect");
+			controller.abort();
 			await pending;
 		}
 
+		// Assert
 		expect({ outcome, childStopped: child.exitCode !== null }).toEqual({
-			outcome: "tool pattern run_subagent did not match any available tool",
+			outcome: disabled ? agentIssue : "no MCP registration handler",
 			childStopped: true,
 		});
+	});
+
+	test("forwards worker provenance and uses a 20-second native MCP watchdog", async () => {
+		// MCP worker startup gets the longer deadline and an isolated environment.
+		// Arrange
+		const fixture = createTempDir("subagent-mcp-watchdog-");
+		const agentFilePath = join(fixture.path, "Worker.md");
+		const staleKey = "pi_Council_tool_allowlist";
+		const staleFile = "pi_Subagent_agent_file";
+		const previous = process.env[staleKey];
+		const previousFile = process.env[staleFile];
+		process.env[staleKey] = "stale council policy";
+		process.env[staleFile] = "stale worker file";
+		const environment = Promise.withResolvers<NodeJS.ProcessEnv>();
+		const harness = createSupervisorHarness(
+			[createChildProcess()],
+			[],
+			undefined,
+			undefined,
+			false,
+			{
+				sessionsDir: fixture.path,
+				onSpawnEnvironment: environment.resolve,
+			},
+		);
+		const timer = spyOn(globalThis, "setTimeout");
+		try {
+			// Act
+			const launch = harness.supervisor.launchWorker({
+				owner: {
+					ownerPiSessionId: "owner",
+					ownerSessionFile: join(fixture.path, "owner.jsonl"),
+				},
+				sessionKey: { ownerPiSessionId: "owner", ownerLocalSessionId: 1 },
+				agentId: "Worker",
+				taskName: "Readiness",
+				launchConfiguration: {
+					cwd: fixture.path,
+					agentFilePath,
+					toolPatterns: ["mcp__docs__*"],
+					modelId: "openai/test-model",
+					provider: "openai",
+					thinking: "off",
+					depth: 1,
+					providerConfigured: true,
+					checkParentAuth: async () => ({ ok: true }),
+					runtimeFacts: {
+						modelProvider: "openai",
+						modelId: "test-model",
+						contextWindow: 100,
+					},
+				},
+			});
+			const env = await environment.promise;
+			const [expire, watchdogDelay] =
+				timer.mock.calls.find(
+					([, delay]) => delay === 20_000 || delay === 10_000,
+				) ?? [];
+			if (typeof expire !== "function") {
+				throw new Error("worker startup watchdog was not armed");
+			}
+			expire();
+			// Assert
+			await expect(launch).rejects.toThrow(
+				`agent Worker (${agentFilePath}): worker startup timed out`,
+			);
+			expect(watchdogDelay).toBe(20_000);
+			expect(env["PI_SUBAGENT_AGENT_FILE"]).toBe(agentFilePath);
+			expect(Object.keys(env)).not.toContain(staleKey);
+			expect(Object.keys(env)).not.toContain(staleFile);
+		} finally {
+			timer.mockRestore();
+			if (previous === undefined) {
+				delete process.env[staleKey];
+			} else {
+				process.env[staleKey] = previous;
+			}
+			if (previousFile === undefined) {
+				delete process.env[staleFile];
+			} else {
+				process.env[staleFile] = previousFile;
+			}
+			fixture.remove();
+		}
 	});
 
 	test("stops a child when cancellation follows prompt acceptance before publication", async () => {
