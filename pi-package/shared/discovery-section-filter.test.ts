@@ -8,6 +8,9 @@ import { matchesAnyToolPattern } from "./tool-policy";
 
 /** Captures the comma-separated tool identifiers in a codemode summary. */
 const TOOL_SUMMARY = /^Tools scripts can call: (.*)$/m;
+/** Identifies namespace bullets and tool declarations, independent of sample prose. */
+const DISCOVERY_IDENTITIES =
+	/^(?:- \w+|### `[^`]+`|declare const tools: \{ \w+)/gm;
 
 /** An allowlisted tool whose truncated name cannot identify its namespace. */
 const truncatedTool = `mcp__${"x".repeat(50)}_12345678`;
@@ -124,4 +127,65 @@ test("filters grouped and ungrouped tools, summaries, and legacy copies", () => 
 		projected?.match(/^### `[^`]+`/gm) ?? null,
 	);
 	expect(empty).toBeUndefined();
+});
+
+// A grouped tool's description list must not become an independent namespace.
+test.each([
+	{ closed: true },
+	{ closed: false },
+])("filters multiline native declarations (closed: $closed)", ({ closed }) => {
+	// Arrange
+	const source = [
+		"<codemode>",
+		'Namespaces of tools scripts can call; a namespace is not a tool, api("<namespace>") shows its tools:',
+		"- mcp__secret",
+		"",
+		"### `mcp__secret__lookup`",
+		"A description with a Markdown list.",
+		"",
+		"- Markdown supported",
+		"",
+		"codemode tool declaration:",
+		"```ts",
+		"declare const tools: { mcp__secret__lookup(args: {",
+		"  /** Query for the lookup. */",
+		"  q: string;",
+		"}): Promise<string>; };",
+		...(closed
+			? [
+					"```",
+					"",
+					"- mcp__docs",
+					"",
+					"### `mcp__docs__search`",
+					"codemode tool declaration:",
+					"```ts",
+					"declare const tools: { mcp__docs__search(args: {}): Promise<string>; };",
+					"```",
+				]
+			: ["", "- mcp__docs", "", "### `mcp__docs__search`"]),
+		"</codemode>",
+	].join("\n");
+
+	// Act
+	const denied = filterCodemodeSection(source, {
+		isNamespaceVisible: () => false,
+		isToolAllowed: () => false,
+	});
+	const projected = filterCodemodeSection(source, {
+		isNamespaceVisible: (name) => name === "mcp__docs",
+		isToolAllowed: (name) => name === "mcp__docs__search",
+	});
+
+	// Assert
+	expect(denied).toBeUndefined();
+	expect(projected?.match(DISCOVERY_IDENTITIES)).toEqual(
+		closed
+			? [
+					"- mcp__docs",
+					"### `mcp__docs__search`",
+					"declare const tools: { mcp__docs__search",
+				]
+			: undefined,
+	);
 });

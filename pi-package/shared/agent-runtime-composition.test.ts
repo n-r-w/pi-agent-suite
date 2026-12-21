@@ -310,14 +310,18 @@ describe("agent runtime composition", () => {
 		]);
 	});
 
-	// Lifecycle reconciliation preserves allowed deferred activations, not blocked ones.
-	test("enforces owner intersections and restores only eligible activations", async () => {
+	// Lifecycle reconciliation preserves allowed search activations, not blocked ones.
+	test.each([
+		"deferred",
+		"codemode",
+	] as const)("enforces owner intersections for %s activations", async (exposure) => {
 		// Arrange
 		const direct = "mcp__team__docs__search";
 		const late = "mcp__team__private";
 		const restored = "mcp__team__docs__restored";
-		const deferred = "mcp__team__docs__lookup";
+		const loaded = "mcp__team__docs__lookup";
 		const blocked = "mcp__team__docs__private";
+		const neverLoaded = "mcp__team__docs__unloaded";
 		const pi = createPi(
 			["read", "subagent_start", restored],
 			[
@@ -327,9 +331,9 @@ describe("agent runtime composition", () => {
 				"tool_search",
 				direct,
 				late,
-				...[restored, deferred, blocked].map((name) => ({
+				...[restored, loaded, blocked, neverLoaded].map((name) => ({
 					name,
-					exposure: "deferred" as const,
+					exposure,
 				})),
 			],
 		);
@@ -357,7 +361,7 @@ describe("agent runtime composition", () => {
 			"subagent_*",
 			direct,
 			restored,
-			deferred,
+			loaded,
 		]);
 		runtime.setRestrictiveToolNames("child-policy", [
 			"read",
@@ -368,17 +372,11 @@ describe("agent runtime composition", () => {
 			"depth",
 			(name) => name !== "subagent_start",
 		);
-		pi.setActiveTools([
-			...pi.getActiveTools(),
-			direct,
-			late,
-			deferred,
-			blocked,
-		]);
+		pi.setActiveTools([...pi.getActiveTools(), direct, late, loaded, blocked]);
 		await run("tool_execution_end");
 		await run("turn_start");
 		expect(new Set(pi.getActiveTools())).toEqual(
-			new Set(["read", "tool_search", direct, restored, deferred]),
+			new Set(["read", "tool_search", direct, restored, loaded]),
 		);
 		expect(await run("tool_call", { toolName: blocked })).toMatchObject({
 			block: true,
@@ -414,7 +412,38 @@ describe("agent runtime composition", () => {
 		runtime.setRestrictiveToolPredicate("depth", undefined);
 		runtime.clearSelectedAgentContribution();
 		expect(new Set(pi.getActiveTools())).toEqual(
-			new Set(["read", "subagent_start", direct, late, restored, deferred]),
+			new Set(["read", "subagent_start", direct, late, restored, loaded]),
+		);
+	});
+
+	// An unrestricted loadout should retain explicit search activations, not passive demotions.
+	test("keeps explicitly loaded codemode tools without an agent policy", async () => {
+		// Arrange
+		const demoted = {
+			name: "mcp__docs__demoted",
+			exposure: "direct" as CatalogTool["exposure"],
+		};
+		const loaded = { name: "mcp__docs__lookup", exposure: "codemode" as const };
+		const pi = createPi(
+			["tool_search", demoted.name],
+			["tool_search", demoted, loaded],
+		);
+		const composition = getAgentRuntimeComposition(pi);
+		composition.reconcileActiveTools();
+		const onToolEnd = pi.handlers.find(
+			({ name }) => name === "tool_execution_end",
+		);
+		const onTurnStart = pi.handlers.find(({ name }) => name === "turn_start");
+
+		// Act: Pi demotes an active direct registration and separately loads a search match.
+		demoted.exposure = "codemode";
+		pi.setActiveTools(["tool_search", demoted.name, loaded.name]);
+		await onToolEnd?.run({}, {});
+		await onTurnStart?.run({}, {});
+
+		// Assert
+		expect(new Set(pi.getActiveTools())).toEqual(
+			new Set(["tool_search", loaded.name]),
 		);
 	});
 

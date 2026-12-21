@@ -210,10 +210,11 @@ function sampleEnd(
 		const line = lines[index] ?? "";
 		if (
 			line.startsWith(`declare const tools: { ${id}(`) &&
-			lines[index - 1] === "```ts" &&
-			lines[index + 1] === "```"
+			lines[index - 1] === "```ts"
 		) {
-			return index + 2;
+			// A generated signature can span multiple lines. Ignore fallback boundaries inside its sample.
+			const fenceEnd = lines.indexOf("```", index + 1);
+			return fenceEnd === -1 ? lines.length : fenceEnd + 1;
 		}
 		if (
 			boundary === undefined &&

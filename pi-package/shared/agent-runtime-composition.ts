@@ -281,7 +281,7 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 	>();
 	/** Stateful batch restrictions, evaluated only on the reconciled candidates. */
 	private readonly restrictiveToolFilters = new Map<string, ActiveToolFilter>();
-	/** Deferred tools activated explicitly during this session or restored by Pi. */
+	/** Searchable tools activated explicitly during this session or restored by Pi. */
 	private readonly sessionDynamicActiveTools = new Set<string>();
 	/** Monotonic token identifying the startup producer that may publish a decision. */
 	private startupDecisionEpoch = 0;
@@ -754,8 +754,8 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 			if (!tool) {
 				continue;
 			}
-			if (tool.exposure === "deferred") {
-				// Pi may have restored an active deferred declaration before our first observation.
+			if (isSearchableExposure(tool.exposure)) {
+				// Pi leaves exposure unchanged when search loads a tool or restores its declaration.
 				if (this.isToolAllowed(name)) {
 					this.sessionDynamicActiveTools.add(name);
 				}
@@ -773,9 +773,7 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 		const candidates = new Set(
 			baseline.filter((name) => {
 				const tool = registered.get(name);
-				return (
-					tool && tool.exposure !== "codemode" && tool.exposure !== "deferred"
-				);
+				return tool && !isSearchableExposure(tool.exposure);
 			}),
 		);
 		for (const name of this.sessionDynamicActiveTools) {
@@ -816,6 +814,11 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 		this.reconcileActiveTools();
 		return this.pi.getActiveTools();
 	}
+}
+
+/** Indirect exposures that Pi can activate explicitly through tool search. */
+function isSearchableExposure(exposure: ToolInfo["exposure"]): boolean {
+	return exposure === "codemode" || exposure === "deferred";
 }
 
 /** Shared denial reported for both blocked execution and inactive tool lookups. */
