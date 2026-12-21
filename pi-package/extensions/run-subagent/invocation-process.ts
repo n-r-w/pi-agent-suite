@@ -1,10 +1,11 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
 	ChildRpcPromptDecision,
 	ChildRpcRuntimeFacts,
 } from "../../shared/child-rpc-completion";
+import { spawnPiProcess } from "../../shared/pi-spawn-target";
 import {
 	readField,
 	readNonEmptyString as readString,
@@ -66,7 +67,7 @@ export function defaultSpawnProcess(
 		readonly stdio: ["pipe", "pipe", "pipe", "ipc"];
 	},
 ): ChildProcess {
-	return spawn(command, args, {
+	return spawnPiProcess(command, args, {
 		cwd: options.cwd,
 		env: options.env,
 		stdio: options.stdio,

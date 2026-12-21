@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -6,6 +6,7 @@ import type { InvocationLaunchConfiguration } from "./invocation-contracts";
 import {
 	buildChildArgs,
 	defaultRuntimeFacts,
+	defaultSpawnProcess,
 	formatExitFailure,
 	readAssistantText,
 	terminalObservation,
@@ -266,5 +267,62 @@ describe("invocation process helpers", () => {
 			abortWrites: ['{"id":"abort","type":"abort"}\n'],
 			abortSignals: [],
 		});
+	});
+
+	test("delegates defaultSpawnProcess through the shared Pi spawn helper with IPC stdio", async () => {
+		// Scenario: run-subagent production launches must route through shared Pi target resolution while preserving IPC and environment.
+		// Arrange.
+		const fakeChild = { pid: 99 } as ChildProcess;
+		const calls: Array<{
+			readonly command: string;
+			readonly args: readonly string[];
+			readonly cwd: unknown;
+			readonly env: Record<string, string | undefined> | undefined;
+			readonly stdio: unknown;
+		}> = [];
+		const spawnSpy = spyOn(
+			await import("../../shared/pi-spawn-target"),
+			"spawnPiProcess",
+		).mockImplementation((command, args, options) => {
+			calls.push({
+				command,
+				args: [...args],
+				cwd: options.cwd,
+				env: options.env === undefined ? undefined : { ...options.env },
+				stdio: Array.isArray(options.stdio)
+					? [...options.stdio]
+					: options.stdio,
+			});
+			return fakeChild;
+		});
+
+		try {
+			// Act.
+			const child = defaultSpawnProcess("pi", ["--mode", "rpc"], {
+				cwd: "/workspace",
+				env: {
+					PI_MANAGED_INSTALL_ROOT: "/install",
+					PI_SUBAGENT_RUNTIME_LEASE: "lease-1",
+				},
+				stdio: ["pipe", "pipe", "pipe", "ipc"],
+			});
+
+			// Assert.
+			expect(child).toBe(fakeChild);
+			expect(calls).toEqual([
+				{
+					command: "pi",
+					args: ["--mode", "rpc"],
+					cwd: "/workspace",
+					env: {
+						PI_MANAGED_INSTALL_ROOT: "/install",
+						PI_SUBAGENT_RUNTIME_LEASE: "lease-1",
+					},
+					stdio: ["pipe", "pipe", "pipe", "ipc"],
+				},
+			]);
+		} finally {
+			spawnSpy.mockRestore();
+		}
 	});
 });

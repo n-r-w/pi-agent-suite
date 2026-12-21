@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createModel } from "../../../test/extensions/convene-council/support/models";
 import {
@@ -16,6 +17,7 @@ import {
 	COUNCIL_RPC_ABORT_GRACE_MS,
 	COUNCIL_RPC_TERM_GRACE_MS,
 	createParticipantRunnerFactory,
+	createRpcParticipantRunnerFactory,
 	type ParticipantRunnerFactoryDependencies,
 } from "./runner";
 import type { ParticipantRunnerFactory } from "./types";
@@ -932,5 +934,57 @@ describe("ParticipantRunner lifecycle", () => {
 		await runner.dispose();
 
 		expect(child.killedSignals).toEqual(["SIGTERM"]);
+	});
+
+	test("routes production council participant spawning through the shared Pi spawn helper", async () => {
+		// Scenario: convene-council production launches must resolve Pi through the shared helper while keeping stdio pipes and inherited env.
+		// Arrange.
+		const fakeProcess = createFakeProcess({ exitOnSignal: "SIGTERM" });
+		const spawnSpy = spyOn(
+			await import("../../shared/pi-spawn-target"),
+			"spawnPiProcess",
+		).mockReturnValue(fakeProcess as unknown as ChildProcess);
+		const previousManagedRoot = process.env["PI_MANAGED_INSTALL_ROOT"];
+		process.env["PI_MANAGED_INSTALL_ROOT"] = "/managed/install";
+		const factory = createRpcParticipantRunnerFactory({
+			childStartupConfig: { authRetry: { maxRetries: 0, delayMs: 1 } },
+			recordChildStartupAttempt: () => undefined,
+		});
+
+		try {
+			// Act.
+			const runner = await factory(createRunnerOptions());
+			const promptWritten = new Promise<void>((resolve) => {
+				fakeProcess.stdin.once("write", () => resolve());
+			});
+			const prompt = runner.prompt("task", undefined);
+			await promptWritten;
+			respond(fakeProcess, "1", "prompt");
+			completePrompt(fakeProcess, "answer");
+			await prompt;
+			await runner.dispose();
+
+			// Assert.
+			expect(spawnSpy).toHaveBeenCalledTimes(1);
+			const call = spawnSpy.mock.calls[0];
+			expect(call?.[0]).toBe("pi");
+			expect(call?.[1]).toContain("--mode");
+			expect(call?.[1]).toContain("rpc");
+			expect(call?.[2]?.cwd).toBe("/tmp/project");
+			expect(call?.[2]?.stdio).toEqual(["pipe", "pipe", "pipe"]);
+			expect(call?.[2]?.env?.["PI_MANAGED_INSTALL_ROOT"]).toBe(
+				"/managed/install",
+			);
+			expect(call?.[2]?.env?.[CHILD_AGENT_PROCESS_ENV]).toBe(
+				CHILD_AGENT_PROCESS_ENV_VALUE,
+			);
+		} finally {
+			spawnSpy.mockRestore();
+			if (previousManagedRoot === undefined) {
+				delete process.env["PI_MANAGED_INSTALL_ROOT"];
+			} else {
+				process.env["PI_MANAGED_INSTALL_ROOT"] = previousManagedRoot;
+			}
+		}
 	});
 });

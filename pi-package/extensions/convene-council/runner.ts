@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { env as processEnv } from "node:process";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
@@ -16,6 +15,7 @@ import {
 	type ChildStartupGate,
 	sharedChildStartupGate,
 } from "../../shared/child-startup-gate";
+import { spawnPiProcess } from "../../shared/pi-spawn-target";
 import { CouncilRpcClient, type CouncilRpcTransport } from "./rpc-client";
 import { buildChildParticipantStartupFromToolArgs } from "./startup";
 import type { ParticipantRunner, ParticipantRunnerFactory } from "./types";
@@ -116,7 +116,7 @@ export function createRpcParticipantRunnerFactory(options: {
 	return createParticipantRunnerFactory({
 		...options,
 		spawnPi(command, args, spawnOptions) {
-			return spawn(command, [...args], {
+			return spawnPiProcess(command, args, {
 				cwd: spawnOptions.cwd,
 				env: { ...filterProcessEnv(), ...spawnOptions.env },
 				stdio: ["pipe", "pipe", "pipe"],

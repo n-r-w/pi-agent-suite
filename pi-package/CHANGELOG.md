@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Subagent and council launches on Windows no longer fail with `spawn pi ENOENT` or lose worker IPC across managed installs, custom agent directories, and global package-manager installs. No user action required.
+
 ## [2.24.1] - 2026-12-12
 
 ### Changed
