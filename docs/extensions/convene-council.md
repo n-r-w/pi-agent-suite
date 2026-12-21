@@ -66,6 +66,15 @@ The extension is disabled when the config file is missing or when `enabled` is n
 
 Participant startup applies the resolved `tools` allowlist to native MCP server tools and resource helpers, including calls through `codemode`. For example, `tools: ["codemode", "mcp__docs__search"]` permits that server tool while excluding other native MCP tools. `tools: ["codemode", "list_mcp_resources"]` permits listing resources while excluding `read_mcp_resource`. The participant always retains `read`.
 
+### Native Pi MCP readiness, isolation, and diagnostics
+
+- **Bounded mid-connect readiness and live refresh**: When `tools` references native Pi MCP server tools (`mcp__*`) or MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`), council execution waits up to 10 seconds for matching native MCP tools to become available and refreshes usable (non-hidden) native MCP tools at execution time while preserving the submission-time snapshot of non-MCP tools. Non-MCP configurations incur zero MCP wait.
+- **Child catalog isolation**: When the resolved participant tool list allows zero native MCP tools, participants are spawned with `--no-mcp` and `--exclude-tools` for any omitted discovery gateway (`codemode`, `tool_search`). When specific native MCP tools are allowed, participants receive `--tools` plus `--exclude-tools` for unlisted MCP tools/resource tools and omitted gateways. Pattern lists containing non-CLI-encodable tokens (such as `,`, leading `+`/`-`, or leading/trailing whitespace) are rejected before spawn.
+- **Prompt hygiene and parent-validated ceiling**: The resolved allowlist is forwarded to participants so outgoing `<mcp_servers>` and `<codemode>` prompt discovery sections omit disallowed native MCP servers and tools (and outgoing `toolsAdded`/`toolsRemoved` declarations exclude disallowed tools). Council retains its parent-validated tool ceiling scope: validation happens in the parent before participants spawn. Participants whose forwarded allowlist includes native MCP tools perform a bounded, best-effort `resources_discover` wait so parent-validated servers can finish connecting before Turn 1 discovery; other participants do not wait.
+- **Diagnostics**: Tool-policy failures, readiness timeouts, and non-CLI-encodable tokens are reported as `[convene-council] <issue>` in UI notifications and thrown as `convene_council: <issue>` before spawning any participant.
+
+Explicit `tools` allowlists that omit `mcp__*` no longer implicitly allow or advertise native Pi MCP tools through `codemode` or `tool_search`.
+
 Unsupported keys make the config invalid.
 
 ## Authentication startup recovery

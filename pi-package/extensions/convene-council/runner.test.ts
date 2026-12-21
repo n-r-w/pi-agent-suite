@@ -5,6 +5,7 @@ import { createModel } from "../../../test/extensions/convene-council/support/mo
 import {
 	CHILD_AGENT_PROCESS_ENV,
 	CHILD_AGENT_PROCESS_ENV_VALUE,
+	COUNCIL_TOOL_ALLOWLIST_ENV,
 } from "../../shared/child-agent-environment";
 import type { ChildAuthStartupAttemptRecord } from "../../shared/child-auth-startup";
 import {
@@ -130,6 +131,8 @@ function createFakeScheduler(): {
 }
 
 interface FakeRunnerFactoryOptions {
+	/** Simulates process environment inherited by the Pi child. */
+	readonly inheritedEnv?: NodeJS.ProcessEnv;
 	readonly scheduler?: ReturnType<typeof createFakeScheduler>;
 	readonly onSpawn?: (process: FakeProcess, attempt: number) => void;
 	readonly startupGate?: ChildStartupGate;
@@ -160,6 +163,7 @@ function createFakeRunnerFactory(options: FakeRunnerFactoryOptions = {}) {
 	return {
 		spawned,
 		factory: createParticipantRunnerFactory({
+			inheritedEnv: options.inheritedEnv ?? {},
 			setTimeout: scheduler.setTimeout,
 			startupGate,
 			childStartupConfig,
@@ -211,7 +215,11 @@ function createRunnerOptions(
 			extensionArgs: ["-e", "./pi-package"],
 			env: { PI_CODING_AGENT_DIR: "/tmp/pi-agent" },
 		},
-		toolArgs: ["--tools", "read"],
+		toolPlan: {
+			allowedTools: ["read"],
+			args: ["--tools", "read"],
+			nativeMcpDisabled: false,
+		},
 		tools: [],
 		ctx: {
 			cwd: "/tmp/project",
@@ -454,6 +462,13 @@ describe("ParticipantRunner lifecycle", () => {
 		});
 		const fake = createFakeRunnerFactory({
 			scheduler: createFakeScheduler(),
+			// Arrange inherited values that must not override a fresh child policy.
+			inheritedEnv: {
+				PATH: "/fixture/bin",
+				pi_subagent_agent: "stale",
+				Pi_CoUnCiL_Stale: "stale",
+				[COUNCIL_TOOL_ALLOWLIST_ENV]: '["write"]',
+			},
 			recordChildStartupAttempt,
 			onSpawn: (process, attempt) => {
 				process.stdin.once("write", () => {
@@ -472,14 +487,26 @@ describe("ParticipantRunner lifecycle", () => {
 		});
 		const runner = await fake.factory(createRunnerOptions());
 
+		// Act.
 		const result = await runner.prompt("recover auth", undefined);
 
+		// Assert.
 		expect(result.content).toEqual([
 			{ type: "text", text: "recovered answer" },
 		]);
 		expect(fake.spawned).toHaveLength(2);
 		expect(fake.spawned[0]?.process.killedSignals).toEqual(["SIGTERM"]);
 		expect(fake.spawned[1]?.args).toEqual(fake.spawned[0]?.args);
+		for (const {
+			options: { env },
+		} of fake.spawned) {
+			expect(env).toEqual({
+				PATH: "/fixture/bin",
+				PI_CODING_AGENT_DIR: "/tmp/pi-agent",
+				[CHILD_AGENT_PROCESS_ENV]: CHILD_AGENT_PROCESS_ENV_VALUE,
+				[COUNCIL_TOOL_ALLOWLIST_ENV]: '["read"]',
+			});
+		}
 		expect(
 			diagnosticEntries.map(({ type, data }) => ({
 				type,

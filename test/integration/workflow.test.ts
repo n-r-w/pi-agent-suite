@@ -61,6 +61,14 @@ test("workflow entry activates a configured workflow and projects its initial st
 		getFlag(): undefined {
 			return undefined;
 		},
+		getAllTools() {
+			return [
+				...tools,
+				...activeTools
+					.filter((name) => !tools.some((tool) => tool.name === name))
+					.map((name) => ({ name })),
+			];
+		},
 		getActiveTools() {
 			return [...activeTools];
 		},

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
+import { createTempDir as createIsolatedTempDir } from "../../test/support/temp-dir";
 import { type AgentDefinition, loadAgentDefinitions } from "./agent-registry";
 import { AGENT_SUITE_DIR_ENV } from "./agent-suite-storage";
 
@@ -225,6 +226,120 @@ describe("agent registry project overlay", () => {
 		});
 	});
 });
+
+describe("agent registry file provenance", () => {
+	// Both global storage routes and the project registry report absolute paths.
+	test.each([
+		"suite",
+		"legacy",
+	] as const)("resolves relative %s and project roots to absolute paths", async (storage) => {
+		// Arrange
+		await withProvenanceFixture(async (root, projectDir) => {
+			const globalDir = join(
+				root,
+				storage,
+				...(storage === "suite" ? ["agent-selection", "agents"] : ["agents"]),
+			);
+			const projectAgentsDir = join(projectDir, ".pi", "agents");
+			await writeAgent(globalDir, "Global.md", "main", "Global");
+			await writeAgent(projectAgentsDir, "Local.md", "subagent", "Local");
+
+			// Act
+			const agents = await loadAgentDefinitions(
+				relative(process.cwd(), projectDir),
+			);
+
+			// Assert
+			expect(findAgent(agents, "Global")).toMatchObject({
+				id: "Global",
+				type: "main",
+				filePath: join(globalDir, "Global.md"),
+			});
+			expect(findAgent(agents, "Local")).toMatchObject({
+				id: "Local",
+				type: "subagent",
+				filePath: join(projectAgentsDir, "Local.md"),
+			});
+		});
+	});
+
+	// The winner's location follows the selected source, not the shared agent ID.
+	test("reports winning project paths and non-overlaid global paths", async () => {
+		// Arrange
+		await withProvenanceFixture(async (root, projectDir) => {
+			const globalDir = join(root, "suite", "agent-selection", "agents");
+			const projectAgentsDir = join(projectDir, ".pi", "agents");
+			await writeAgent(globalDir, "Worker.md", "main", "Global worker");
+			await writeAgent(globalDir, "GlobalOnly.md", "main", "Global only");
+			await writeAgent(
+				projectAgentsDir,
+				"Worker.md",
+				"subagent",
+				"Project worker",
+			);
+
+			// Act
+			const agents = await loadAgentDefinitions(projectDir);
+
+			// Assert
+			expect(findAgent(agents, "Worker")).toMatchObject({
+				id: "Worker",
+				type: "subagent",
+				filePath: join(projectAgentsDir, "Worker.md"),
+			});
+			expect(findAgent(agents, "GlobalOnly")).toMatchObject({
+				id: "GlobalOnly",
+				type: "main",
+				filePath: join(globalDir, "GlobalOnly.md"),
+			});
+		});
+	});
+
+	// File provenance is attached by the registry, not supplied by an agent file.
+	test("rejects filePath as a frontmatter field", async () => {
+		// Arrange
+		await withProvenanceFixture(async (root, projectDir) => {
+			const globalDir = join(root, "suite", "agent-selection", "agents");
+			await writeAgent(globalDir, "Valid.md", "main", "Valid");
+			await writeFile(
+				join(globalDir, "Invalid.md"),
+				"---\nfilePath: other.md\n---\n",
+			);
+
+			// Act
+			const agents = await loadAgentDefinitions(projectDir, () => {});
+
+			// Assert
+			expect(agents.map(({ id }) => id)).toEqual(["Valid"]);
+		});
+	});
+});
+
+/** Isolates both global storage routes and the project in one temporary tree. */
+async function withProvenanceFixture(
+	run: (root: string, projectDir: string) => Promise<void>,
+): Promise<void> {
+	const fixture = createIsolatedTempDir("agent-registry-provenance-");
+	const previous = {
+		[AGENT_SUITE_DIR_ENV]: process.env[AGENT_SUITE_DIR_ENV],
+		PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"],
+	};
+	try {
+		const relativeRoot = relative(process.cwd(), fixture.path);
+		process.env[AGENT_SUITE_DIR_ENV] = join(relativeRoot, "suite");
+		process.env["PI_CODING_AGENT_DIR"] = join(relativeRoot, "legacy");
+		await run(fixture.path, join(fixture.path, "project"));
+	} finally {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) {
+				delete process.env[key];
+			} else {
+				process.env[key] = value;
+			}
+		}
+		fixture.remove();
+	}
+}
 
 /** Runs one registry test with isolated global and project roots. */
 async function withRegistryFixture(

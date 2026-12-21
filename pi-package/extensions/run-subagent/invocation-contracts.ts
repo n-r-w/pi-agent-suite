@@ -106,6 +106,12 @@ export interface InvocationLaunchConfiguration {
 	readonly modelId: string;
 	readonly provider: string;
 	readonly thinking: string;
+	/** Absolute path to the definition selected by the parent registry. */
+	readonly agentFilePath?: string;
+	/** Whether this launch explicitly disables Pi's built-in MCP extension. */
+	readonly nativeMcpDisabled?: boolean;
+	/** Native catalog isolation arguments derived from the declared patterns. */
+	readonly toolCliArgs?: readonly string[];
 	readonly toolPatterns?: readonly string[];
 	readonly workflowIds?: readonly string[];
 	readonly depth: number;

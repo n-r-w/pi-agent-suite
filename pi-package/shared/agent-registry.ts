@@ -1,5 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { type AgentFileSource, selectAgentFiles } from "./agent-file-overlay";
 import {
@@ -36,13 +36,23 @@ interface AgentFile {
 
 /** Validated agent definition used by agent-related extensions. */
 export interface AgentDefinition {
+	/** Exact NFC identity derived from the definition filename. */
 	readonly id: string;
+	/** Optional descriptive text, empty when omitted. */
 	readonly description: string;
+	/** Launch surfaces that can select this definition. */
 	readonly type: AgentType;
+	/** Absolute path to the winning definition; absent for synthetic definitions. */
+	readonly filePath?: string;
+	/** Instructions from the definition body. */
 	readonly prompt: string;
+	/** Model and thinking preferences when configured. */
 	readonly model?: ModelSettings;
+	/** Raw allowlist patterns; omitted means no agent-level restriction. */
 	readonly tools?: readonly string[];
+	/** Workflow identities permitted by the definition, when specified. */
 	readonly workflows?: readonly string[];
+	/** Delegable agent identities permitted by the definition, when specified. */
 	readonly agents?: readonly string[];
 }
 
@@ -168,7 +178,7 @@ async function readAgentDefinition(
 	file: AgentFile,
 	reportWarning: (warning: string) => void,
 ): Promise<AgentDefinition | undefined> {
-	const filePath = join(file.directory.path, file.entry);
+	const filePath = resolve(file.directory.path, file.entry);
 	let content: string;
 	try {
 		content = await readFile(filePath, "utf8");
@@ -180,7 +190,7 @@ async function readAgentDefinition(
 	}
 
 	try {
-		return parseAgentDefinition(file.entry, content);
+		return { ...parseAgentDefinition(file.entry, content), filePath };
 	} catch (error) {
 		reportWarning(
 			`invalid agent definition ${filePath}; skipped: ${formatError(error)}`,

@@ -26,6 +26,7 @@ export function buildSelectedAgentContribution(
 			...(agent.agents === undefined ? {} : { agents: agent.agents }),
 		},
 		...(agent.model === undefined ? {} : { model: agent.model }),
+		...(agent.tools === undefined ? {} : { toolPatterns: agent.tools }),
 		...(policies.tools === undefined ? {} : { tools: policies.tools }),
 	};
 }

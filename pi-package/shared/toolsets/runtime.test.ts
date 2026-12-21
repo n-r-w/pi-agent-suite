@@ -45,6 +45,12 @@ function createFakePi(initialTools: readonly string[]): FakePiControls {
 				activeTools.push(definition.name);
 			}
 		},
+		getAllTools() {
+			return [
+				...initialTools.map((name) => ({ name })),
+				...definitions.values(),
+			];
+		},
 		getActiveTools() {
 			return [...activeTools];
 		},
@@ -90,6 +96,11 @@ describe("toolset runtime", () => {
 				handlers.set(event, [...(handlers.get(event) ?? []), handler]);
 			},
 			registerTool() {},
+			getAllTools() {
+				return ["read", "files_read", "activate_toolset"].map((name) => ({
+					name,
+				}));
+			},
 			getActiveTools() {
 				if (!runtimeReady) {
 					throw new Error("Extension runtime not initialized");

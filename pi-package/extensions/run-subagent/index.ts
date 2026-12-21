@@ -10,7 +10,12 @@ import type {
 import { Key } from "@earendil-works/pi-tui";
 import { isAbortedAgentRun } from "../../shared/agent-end-state";
 import { getAgentRegistryWarningReporter } from "../../shared/agent-registry-warnings";
-import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
+import {
+	type AgentRuntimeComposition,
+	getAgentRuntimeComposition,
+	type StartupDecision,
+	type StartupDecisionStatus,
+} from "../../shared/agent-runtime-composition";
 import { getSuiteExtensionDir } from "../../shared/agent-suite-storage";
 import type { AuxiliaryLlmCompletion } from "../../shared/auxiliary-llm";
 import {
@@ -28,6 +33,7 @@ import {
 import { isCompactionInterruptionActive } from "../../shared/compaction-trigger-protocol";
 import { readFooterConfig } from "../../shared/footer-config";
 import { registerKnowledgeHierarchyClient } from "../../shared/knowledge-runtime";
+import { formatAgentToolPolicyIssue } from "../../shared/tool-policy";
 import {
 	type PackagePresentationEventBus,
 	registerPackageTool,
@@ -39,8 +45,10 @@ import {
 	applyChildToolPolicy,
 	isAgentAvailableForCaller,
 	loadCallableAgents,
+	type PendingChildToolPolicy,
 	publishPromptContribution,
 	resolveLaunchConfiguration,
+	setChildToolPolicy,
 } from "./agent-policy";
 import {
 	attachWaitTerminalInput,
@@ -100,7 +108,11 @@ import {
 import { type ExitTarget, LaunchGate } from "./launch-gate";
 import {
 	applyLaunchedSubagent,
+	applyResolvedLaunchedSubagent,
 	failLaunchWhenDisabled,
+	formatLaunchedSubagentIssue,
+	LAUNCHED_SUBAGENT_PENDING_TOOL_OWNER,
+	type PendingLaunchedSubagent,
 	registerLaunchedSubagentFlag,
 } from "./launched-subagent";
 import { ManagementProjectionRuntime } from "./management-screen/runtime";
@@ -150,6 +162,10 @@ import {
 } from "./semantic-rendering.ts";
 import { SessionCatalog } from "./session-catalog";
 import { SessionSnapshotLoader } from "./session-snapshot-loader";
+import {
+	type DiscoveredToolPolicy,
+	discoverToolPolicy,
+} from "./startup-tool-policy";
 import { executeSubagentQuery } from "./subagent-query";
 import { createToolPresentationRegistry } from "./tool-rendering.ts";
 import { WaitCoordinator } from "./wait-coordinator";
@@ -187,6 +203,43 @@ interface RootRuntime {
 	dispose(): void;
 }
 
+/** Context of one session initialization attempt. */
+interface SessionInitialization {
+	/** Pi extension API for the session. */
+	readonly pi: ExtensionAPI;
+	/** Runtime state for this extension. */
+	readonly state: RuntimeState;
+	/** Starter event, retained for fork materialization. */
+	readonly event: SessionStartEvent;
+	/** Session context supplied by Pi. */
+	readonly ctx: ExtensionContext;
+	/** Lifecycle epoch that owns initialization. */
+	readonly epoch: number;
+}
+
+/** A startup that must wait for Pi to finish all session_start handlers. */
+interface PendingSessionStartup {
+	/** Session whose runtime may be initialized after discovery. */
+	readonly epoch: number;
+	/** Original session event, including any fork materialization requirement. */
+	readonly event: SessionStartEvent;
+	/** Transported child policy or standalone launch to complete. */
+	readonly target:
+		| { readonly kind: "child"; readonly policy: PendingChildToolPolicy }
+		| { readonly kind: "standalone"; readonly policy: PendingLaunchedSubagent };
+	/** Aborts observation and prevents stale completion after a lifecycle change. */
+	readonly controller: AbortController;
+	/** Publishes the terminal result once. */
+	readonly settle: (status: StartupDecisionStatus) => void;
+	/** Launch gate completion, including runtime initialization after a successful decision. */
+	readonly completion: Promise<void>;
+	/** Releases the gate when this lifecycle attempt no longer needs it. */
+	readonly release: () => void;
+	/** Joins duplicate discovery callbacks to one observation. */
+	discovery?: Promise<void>;
+}
+
+/** Mutable state owned by the extension for one Pi runtime. */
 interface RuntimeState extends WaitUiDetachState {
 	readonly resolveConfig: () => Promise<SubagentsConfig>;
 	readonly failures: Map<string, SubagentFailureDetails>;
@@ -200,6 +253,15 @@ interface RuntimeState extends WaitUiDetachState {
 	config: SubagentsConfig | undefined;
 	initialization: Promise<void> | undefined;
 	readonly pendingInitializations: Set<Promise<void>>;
+	/** Latest startup staged for resources_discover, if this extension owns one. */
+	pendingStartup?: PendingSessionStartup;
+	/** Publication owned by this extension until the next lifecycle boundary. */
+	startupDecision?: {
+		/** Runtime that received the decision, even if another runtime replaces it. */
+		readonly composition: AgentRuntimeComposition;
+		/** Promise identity used to recognize the publication at cleanup. */
+		readonly decision: Promise<StartupDecision>;
+	};
 	lifecycleEpoch: number;
 	sessionActive: boolean;
 	workerBridge: WorkerRuntimeBridge | undefined;
@@ -390,7 +452,7 @@ async function resolveRuntimeState(state: RuntimeState): Promise<RuntimeState> {
 			"Subagent tools are unavailable",
 		);
 	}
-	if (!state.sessionActive) {
+	if (!state.sessionActive || state.launch.failed) {
 		throw new SubagentToolError(
 			"start_failed",
 			"Subagent tools are unavailable",
@@ -413,21 +475,35 @@ function registerLifecycleHandlers(
 	pi: ExtensionAPI,
 	state: RuntimeState,
 ): void {
-	pi.on("session_start", (event, ctx) => {
-		const init = state.launch.run(() =>
-			handleSessionStart(pi, state, event, ctx),
+	pi.on("session_start", async (event, ctx) => {
+		const start = state.launch.run(
+			() => handleSessionStart(pi, state, event, ctx),
+			(pending) => pending?.completion,
 		);
+		const init = start.then((pending) => pending?.completion);
 		state.initialization = init;
-		const tracked = init.then(
-			() => {
-				state.pendingInitializations.delete(tracked);
-			},
-			() => {
-				state.pendingInitializations.delete(tracked);
-			},
-		);
-		state.pendingInitializations.add(tracked);
-		return init;
+		trackInitialization(state, init);
+		await start;
+	});
+	pi.on("resources_discover", async (_event, ctx) => {
+		const pending = state.pendingStartup;
+		if (pending === undefined) {
+			return;
+		}
+		if (pending.discovery === undefined) {
+			pending.discovery = completePendingStartup(pi, state, ctx, pending);
+			trackInitialization(state, pending.discovery);
+		}
+		await pending.discovery;
+	});
+	// Only wait on launch completion when a --subagent flag or staged startup barrier is active.
+	pi.on("before_agent_start", async () => {
+		if (
+			state.pendingStartup !== undefined ||
+			getAgentRuntimeComposition(pi).getLaunchedSubagentId() !== undefined
+		) {
+			await state.launch.wait();
+		}
 	});
 	// Pi can accept input before session_start settles, and a failed launch must run no agent.
 	pi.on("input", async () => {
@@ -455,6 +531,7 @@ function registerLifecycleHandlers(
 	);
 	pi.on("session_shutdown", (_event, ctx) => {
 		discardBufferedAsyncCallbacks(pi);
+		cancelSessionStartup(state);
 		return handleSessionShutdown(state, ctx);
 	});
 	pi.on("tool_result", (event) => {
@@ -476,7 +553,8 @@ async function handleSessionStart(
 	state: RuntimeState,
 	event: SessionStartEvent,
 	ctx: ExtensionContext,
-): Promise<void> {
+): Promise<PendingSessionStartup | undefined> {
+	cancelSessionStartup(state);
 	const epoch = ++state.lifecycleEpoch;
 	state.sessionActive = true;
 	state.rootRuntime?.dispose();
@@ -488,17 +566,74 @@ async function handleSessionStart(
 	getAgentRegistryWarningReporter(pi, ctx);
 	const config = await state.resolveConfig();
 	if (state.lifecycleEpoch !== epoch) {
-		return;
+		return undefined;
 	}
 	state.config = config;
+	const composition = getAgentRuntimeComposition(pi);
+	const rejectStartup = () =>
+		publishStartupDecision(
+			composition,
+			state,
+			Promise.resolve({ status: "fatal" }),
+		);
+	const publishLaunchFailure = () => {
+		const { failed } = state.launch;
+		if (failed) {
+			rejectStartup();
+		}
+		return failed;
+	};
 	if (!config.enabled) {
 		if (config.issue !== undefined && ctx.hasUI) {
 			ctx.ui.notify(config.issue, "error");
 		}
 		failLaunchWhenDisabled(pi, ctx, state.launch, config.issue);
-		return;
+		publishLaunchFailure();
+		return undefined;
 	}
 	state.workerBridge ??= installWorkerRuntimeBridge();
+	publishSessionToolPresentation(pi, state, ctx, config);
+	const session = { pi, state, event, ctx, epoch };
+	let policy: PendingChildToolPolicy | undefined;
+	try {
+		policy = applyChildToolPolicy(pi);
+	} catch (error) {
+		rejectStartup();
+		throw error;
+	}
+	if (policy !== undefined) {
+		return stagePendingStartup(session, {
+			kind: "child",
+			policy,
+		});
+	}
+	if (state.workerBridge === undefined) {
+		const launch = await applyLaunchedSubagent(pi, ctx, state.launch);
+		if (state.lifecycleEpoch !== epoch || publishLaunchFailure()) {
+			return undefined;
+		}
+		if (launch !== undefined) {
+			composition.setRestrictiveToolPatterns(
+				LAUNCHED_SUBAGENT_PENDING_TOOL_OWNER,
+				[],
+			);
+			return stagePendingStartup(session, {
+				kind: "standalone",
+				policy: launch,
+			});
+		}
+	}
+	await initializeSessionRuntime(session);
+	return undefined;
+}
+
+/** Publishes mode- and depth-aware presentation before policy validation. */
+function publishSessionToolPresentation(
+	pi: ExtensionAPI,
+	state: RuntimeState,
+	ctx: ExtensionContext,
+	config: SubagentsConfig,
+): void {
 	state.hideWaitTool =
 		isInteractiveTuiSession(ctx) &&
 		!isChildAgentEnvironment() &&
@@ -516,36 +651,175 @@ async function handleSessionStart(
 	} else {
 		getAgentRuntimeComposition(pi).reconcileActiveTools();
 	}
-	applyChildToolPolicy(pi);
-	if (state.workerBridge === undefined) {
-		await initializeRootSession({ pi, state, event, ctx, epoch });
-		return;
-	}
-	await initializeWorkerSession({
-		pi,
-		state,
-		ctx,
-		workerBridge: state.workerBridge,
-		epoch,
-	});
 }
 
-async function initializeRootSession(options: {
-	readonly pi: ExtensionAPI;
-	readonly state: RuntimeState;
-	readonly event: SessionStartEvent;
-	readonly ctx: ExtensionContext;
-	readonly epoch: number;
-}): Promise<void> {
+/** Tracks active initialization for shutdown without swallowing the hook's own error. */
+function trackInitialization(
+	state: RuntimeState,
+	initialization: Promise<void>,
+): void {
+	const tracked = initialization.then(forget, forget);
+	state.pendingInitializations.add(tracked);
+	function forget(): void {
+		state.pendingInitializations.delete(tracked);
+	}
+}
+
+/** Registers the startup decision without beginning observation in session_start. */
+function stagePendingStartup(
+	{ pi, state, event, epoch }: SessionInitialization,
+	target: PendingSessionStartup["target"],
+): PendingSessionStartup {
+	const decision = Promise.withResolvers<StartupDecision>();
+	const completion = Promise.withResolvers<void>();
+	const pending: PendingSessionStartup = {
+		epoch,
+		event,
+		target,
+		controller: new AbortController(),
+		settle: (status) => decision.resolve({ status }),
+		completion: completion.promise,
+		release: () => completion.resolve(),
+	};
+	state.pendingStartup = pending;
+	publishStartupDecision(
+		getAgentRuntimeComposition(pi),
+		state,
+		decision.promise,
+	);
+	return pending;
+}
+
+/** Shares the policy outcome with workflow and retains its identity for cleanup. */
+function publishStartupDecision(
+	composition: AgentRuntimeComposition,
+	state: RuntimeState,
+	decision: Promise<StartupDecision>,
+): void {
+	state.startupDecision = { composition, decision };
+	composition.registerStartupDecision(
+		composition.allocateStartupDecisionEpoch(),
+		decision,
+	);
+}
+
+/** Cancels this extension's older startup without disturbing a different startup producer. */
+function cancelSessionStartup(state: RuntimeState): void {
+	const publication = state.startupDecision;
+	if (publication === undefined) {
+		return;
+	}
+	delete state.startupDecision;
+	const { composition, decision } = publication;
+	const pending = state.pendingStartup;
+	if (pending !== undefined) {
+		delete state.pendingStartup;
+		pending.controller.abort();
+		pending.settle("cancelled");
+		pending.release();
+		if (pending.target.kind === "standalone") {
+			composition.setRestrictiveToolPatterns(
+				LAUNCHED_SUBAGENT_PENDING_TOOL_OWNER,
+				undefined,
+			);
+		}
+	}
+	if (composition.getPendingStartupDecision() === decision) {
+		composition.allocateStartupDecisionEpoch();
+	}
+}
+
+/** Completes policy validation after Pi's built-in MCP session_start has run. */
+async function completePendingStartup(
+	pi: ExtensionAPI,
+	state: RuntimeState,
+	ctx: ExtensionContext,
+	pending: PendingSessionStartup,
+): Promise<void> {
+	const {
+		target,
+		epoch,
+		event,
+		controller: { signal },
+	} = pending;
+	const isCurrent = () => state.lifecycleEpoch === epoch && !signal.aborted;
+	try {
+		const result: DiscoveredToolPolicy = await discoverToolPolicy(
+			pi,
+			ctx,
+			target.policy.patterns,
+			signal,
+		).catch((error: unknown) => ({ issue: errorMessage(error) }));
+		if (!isCurrent() || "cancelled" in result) {
+			pending.settle("cancelled");
+			return;
+		}
+		if ("issue" in result) {
+			pending.settle("fatal");
+			if (target.kind === "child") {
+				const { agentId, filePath } = target.policy;
+				throw new Error(
+					formatAgentToolPolicyIssue(agentId, filePath, result.issue),
+				);
+			}
+			state.launch.fail(
+				ctx,
+				formatLaunchedSubagentIssue(target.policy.agent, result.issue),
+			);
+			return;
+		}
+		if (target.kind === "child") {
+			setChildToolPolicy(pi, result.tools, target.policy.patterns);
+		} else {
+			await applyResolvedLaunchedSubagent(state.launch, {
+				pi,
+				ctx,
+				agent: target.policy.agent,
+				tools: result.tools,
+				signal,
+			});
+			if (!isCurrent()) {
+				return;
+			}
+			if (state.launch.failed) {
+				pending.settle("fatal");
+				return;
+			}
+		}
+		pending.settle("ready");
+		await initializeSessionRuntime({ pi, state, event, ctx, epoch });
+	} finally {
+		pending.release();
+	}
+}
+
+/** Initializes the appropriate runtime only once startup policy has passed. */
+async function initializeSessionRuntime(
+	session: SessionInitialization,
+): Promise<void> {
+	const { pi, state, ctx, epoch } = session;
+	if (state.workerBridge === undefined) {
+		await initializeRootSession(session);
+	} else {
+		await initializeWorkerSession({
+			pi,
+			state,
+			ctx,
+			workerBridge: state.workerBridge,
+			epoch,
+		});
+	}
+}
+
+/** Creates and publishes the root runtime after launch validation. */
+async function initializeRootSession(
+	options: SessionInitialization,
+): Promise<void> {
 	const { pi, state, event, ctx, epoch } = options;
 	if (event.reason === "fork") {
 		materializeForkHierarchy(ctx.sessionManager, (snapshot) => {
 			pi.appendEntry(SUBAGENT_JOURNAL_CUSTOM_TYPE, snapshot);
 		});
-	}
-	await applyLaunchedSubagent(pi, ctx, state.launch);
-	if (state.lifecycleEpoch !== epoch) {
-		return;
 	}
 	const runtime = await createRootRuntime(pi, ctx, state);
 	if (state.lifecycleEpoch !== epoch) {
@@ -650,7 +924,7 @@ async function handleSessionShutdown(
 		disposeWaitTerminalInput(state);
 		await disposeCurrentRootRuntime(state);
 	}
-	if (state.workerBridge !== undefined) {
+	if (state.workerBridge !== undefined && state.workerWriter !== undefined) {
 		try {
 			await state.workerBridge.request("owner_stopping", {});
 		} finally {

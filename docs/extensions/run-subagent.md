@@ -132,6 +132,24 @@ A project agent definition supplies the child prompt, model, thinking level, too
 
 An agent definition can allow any subset of the four tools by name. At or beyond the configured depth limit, all four subagent tools are removed while unrelated child tools remain active. Invalid child tool policy fails closed by activating no child tools.
 
+### Native Pi MCP tool policy and readiness
+
+When an agent definition sets an explicit `tools` allowlist on Pi 1.10.0, both `subagent_start` and `--subagent` enforce it across native Pi MCP server tools (`mcp__*`) and MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`):
+
+- **Bounded readiness waiting**: When `tools` references `mcp__*` or an MCP resource tool, startup waits up to 10 seconds after `session_start` (during `resources_discover`, once `builtin:mcp` has started) for matching native MCP tools to become available. For `subagent_start` workers using native MCP, the parent startup watchdog is 20 seconds (non-MCP launches keep the 10-second watchdog). When `tools` omits native MCP patterns or is omitted altogether, no MCP readiness wait is performed.
+- **Strict fail-hard validation**: Full wildcard `*`, unmatched patterns (including typos), disabled/unconfigured/failed/hidden/timed-out servers, and `subagents.extensions.mode: "none"` (when `builtin:mcp` is not loaded) all fail immediately or after the bounded deadline without starting a degraded agent.
+- **Child catalog isolation (`subagent_start`)**:
+  - When `tools` allows zero native MCP tools (including `tools: []` and `tools: [read, codemode]`), the child is spawned with `--no-mcp` and `--exclude-tools` for any omitted discovery gateway (`codemode`, `tool_search`). Pre-ready `extension_error` events for `register_mcp_server` are ignored under `--no-mcp` so unrelated extensions do not break startup.
+  - When `tools` allows specific native MCP tools, the child is spawned with `--tools` (isolating the allowlist) and `--exclude-tools` for unlisted MCP resource tools and omitted `codemode`/`tool_search` gateways.
+  - If a pattern list combines native MCP isolation with a token that cannot be losslessly encoded in Pi's CLI flags (such as `,`, leading `+`/`-`, or leading/trailing whitespace), `subagent_start` rejects the launch before spawning with a contextual error.
+- **Discovery hygiene and `--subagent` platform boundary**: Outgoing system prompts filter `<mcp_servers>` and `<codemode>` so disallowed native MCP servers and tools are omitted (in both custom and default prompts), and outgoing `toolsAdded`/`toolsRemoved` declarations exclude disallowed tools. Because `--subagent` runs inside an already-started Pi session where registered `codemode`/`deferred` tools cannot be unregistered at runtime, it enforces prompt discovery hygiene, excludes disallowed `direct` MCP tools from active tools, and deterministically blocks calls to disallowed `codemode`/`deferred` tools before execution with an explicit policy-denial message (`tool <name> is not allowed by the active agent tool policy`).
+- **Prompt-caching note (accepted limitation)**: When all required native MCP servers finish connecting before Turn 1, the projected prompt prefix remains stable across turns. If an agent uses a broad wildcard such as `mcp__*` that is already satisfied by one server before Turn 1 and a second permitted native MCP server finishes connecting after Turn 1, re-projecting outgoing `<mcp_servers>`/`<codemode>` sections against live registered namespace witnesses can rewrite an earlier outgoing `system` message and invalidate provider prefix caching on models that support mid-conversation system messages.
+- **Actionable diagnostics**: Tool-policy failures identify the agent ID, absolute definition file path, and offending rule or pattern:
+  - `subagent_start`: `[start_failed] agent <id> (<filePath>): <issue>`
+  - `--subagent`: `[subagents] --subagent <id> (<filePath>): <issue>` (on stderr, with exit code `1`)
+
+Omitting `tools` imposes no additional native Pi MCP restriction beyond existing Pi and extension policies. Explicit `tools` allowlists that omit `mcp__*` no longer implicitly allow or advertise native Pi MCP tools through `codemode` or `tool_search`.
+
 The optional `workflows` frontmatter field restricts which catalog workflows the child can activate. Matching is exact and case-sensitive after NFC normalization; omission allows activation of every catalog workflow, and `workflows: []` allows no catalog activation. This field does not block the current active workflow; child tools still control workflow operations. Unknown or NFC-equivalent duplicate names reject the launch before authorization and process startup. The launcher sends canonical IDs to the child through its owned environment; callers do not configure this transport directly.
 
 ## Launching a subagent from the command line
@@ -161,7 +179,7 @@ When Pi cannot apply the agent named by `--subagent`, the process runs no agent 
 | No definition has the ID, or the file of the definition is invalid | The ID has no valid definition. For an invalid file, the reason includes the validation message of the registry. |
 | The definition has `type: main` | `--subagent` runs only `type: subagent` or `type: both`. |
 | The model cannot be used | The model of the definition is not found, Pi has no credentials for its provider, or the credential command of the provider fails. The extension resolves the credentials at session start, also when the model of the definition equals the session model or the definition names no model. |
-| The definition cannot be applied | A tool pattern matches no tool, a workflow name is unknown, or applying the definition raises an unexpected error. |
+| The definition cannot be applied | A tool pattern matches no tool, uses full wildcard `*`, times out waiting for native MCP tools, or fails to apply (including workflow validation errors). Tool-policy errors are reported as `[subagents] --subagent <id> (<filePath>): <issue>`. |
 | `--agent` is set in the same process | The two flags name two agents. [main-agent-selection](main-agent-selection.md#cli-flags) shares the `--agent` value for this check. |
 | `enabled: false`, or an invalid configuration, disables `run-subagent` | A disabled `run-subagent` cannot apply the definition. The reason includes the configuration issue, if there is one. |
 

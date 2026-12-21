@@ -174,7 +174,7 @@ function createExtensionApiFake(
 		registerResourceProvider(): void {},
 		registerCustomProvider(): void {},
 		getAllTools() {
-			return [];
+			return [...tools];
 		},
 		getActiveTools() {
 			return activeTools;

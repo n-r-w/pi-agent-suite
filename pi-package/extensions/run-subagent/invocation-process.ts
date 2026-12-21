@@ -46,6 +46,7 @@ export function buildChildArgs(options: {
 		"-e",
 		options.packagePath,
 		...sessionArgs,
+		...(options.launch?.toolCliArgs ?? []),
 		...(options.launch === undefined
 			? []
 			: [

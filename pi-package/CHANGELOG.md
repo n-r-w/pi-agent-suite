@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `run-subagent`, `main-agent-selection`, and `convene-council` now wait (with a bounded timeout) for native Pi 1.10.0 MCP tools to connect when an explicit `tools` allowlist references `mcp__*` or MCP resource tools, without adding startup latency for non-MCP agents or councils.
+- Explicit `tools` allowlists now enforce least-privilege access over native Pi MCP tools across `direct`, `codemode`, and `deferred` exposures, isolate newly spawned child catalogs (`--no-mcp` when no native MCP tools are allowed, `--tools`/`--exclude-tools` when specific native MCP tools are allowed), and filter disallowed native MCP servers and tools from outgoing `<mcp_servers>` and `<codemode>` prompt discovery sections. This is an intentional tightening: explicit `tools` allowlists that omit `mcp__*` no longer implicitly allow or advertise native Pi MCP tools through `codemode` or `tool_search`. No migration or user action is required unless an existing agent relied on undeclared native MCP access.
+- Switching away from a restricted main agent or running `/agent none` immediately restores baseline tools and unrestricted discovery sections. Rapid interactive `/agent` switches cancel superseded waits and serialize commits, and startup selection finishes before `workflow` synchronizes its stage model and tools.
+- Tool-policy failures across `subagent_start`, `--subagent`, and `main-agent-selection` now include the failing agent ID and absolute definition file path alongside the offending rule or timeout. `convene-council` retains its council-prefixed diagnostics for UI notifications and thrown tool errors.
+
 ### Fixed
 
 - Subagent and council launches on Windows no longer fail with `spawn pi ENOENT` or lose worker IPC across managed installs, custom agent directories, and global package-manager installs. No user action required.

@@ -1,5 +1,6 @@
 import { env as processEnv } from "node:process";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { scrubOwnedChildAgentEnv } from "../../shared/child-agent-environment";
 import {
 	type ChildAuthStartupAttemptRecord,
 	type ChildParentAuthResult,
@@ -39,7 +40,10 @@ export interface SpawnedParticipantProcess {
 	kill(signal?: string): boolean;
 }
 
+/** Process and startup dependencies for participant RPC runners. */
 export interface ParticipantRunnerFactoryDependencies {
+	/** Parent environment copied into each child after removing stale agent policies. */
+	readonly inheritedEnv?: NodeJS.ProcessEnv;
 	setTimeout?: (callback: () => void, delayMs: number) => unknown;
 	clearTimeout?: (handle: unknown) => void;
 	startupGate?: ChildStartupGate;
@@ -64,7 +68,7 @@ export function createParticipantRunnerFactory(
 			sessionFile: options.sessionFile,
 			sessionDir: options.sessionDir,
 			systemPrompt: options.systemPrompt,
-			toolArgs: options.toolArgs,
+			toolPlan: options.toolPlan,
 		});
 		const runtimeFacts = resolveChildRpcRuntimeFacts({
 			modelId: `${options.runtime.model.provider}/${options.runtime.model.id}`,
@@ -75,7 +79,10 @@ export function createParticipantRunnerFactory(
 			launch(onSessionEvent) {
 				const child = dependencies.spawnPi("pi", startup.args, {
 					cwd: options.ctx.cwd,
-					env: startup.env,
+					env: {
+						...scrubOwnedChildAgentEnv(dependencies.inheritedEnv ?? {}),
+						...startup.env,
+					},
 				});
 				return {
 					child,
@@ -115,10 +122,11 @@ export function createRpcParticipantRunnerFactory(options: {
 }): ParticipantRunnerFactory {
 	return createParticipantRunnerFactory({
 		...options,
+		inheritedEnv: processEnv,
 		spawnPi(command, args, spawnOptions) {
 			return spawnPiProcess(command, args, {
 				cwd: spawnOptions.cwd,
-				env: { ...filterProcessEnv(), ...spawnOptions.env },
+				env: spawnOptions.env,
 				stdio: ["pipe", "pipe", "pipe"],
 			}) as unknown as SpawnedParticipantProcess;
 		},
@@ -411,15 +419,4 @@ function createProcessTransport(
 			});
 		},
 	};
-}
-
-/** Copies defined process environment values for child process inheritance. */
-function filterProcessEnv(): Record<string, string> {
-	const result: Record<string, string> = {};
-	for (const [key, value] of Object.entries(processEnv)) {
-		if (value !== undefined) {
-			result[key] = value;
-		}
-	}
-	return result;
 }

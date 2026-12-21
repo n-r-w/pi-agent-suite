@@ -163,20 +163,24 @@ test("reads the base for Suite contributors without folding in the native model"
 	const composition = getPromptComposition(pi);
 	const model = { id: "fixture", name: "Fixture", provider: "fixture" };
 	const seen: unknown[] = [];
+	const discovery = { codemode: "fixture", mcp_servers: "fixture" };
+	const sections = { ...discovery, other: "fixture" };
+	const systemPromptOptions = { sections, model };
 	const event = {
 		type: "before_agent_start",
-		systemPromptOptions: { sections: {}, model },
+		systemPromptOptions,
 		get systemPrompt() {
-			seen.push(this.systemPromptOptions.model);
+			seen.push(systemPromptOptions.model, Object.keys(sections));
 			return "base";
 		},
-	} as BeforeAgentStartEvent;
+	} as unknown as BeforeAgentStartEvent;
 
 	// Act
 	composition.read(event);
 
 	// Assert
-	expect(seen).toEqual([undefined]);
+	expect(seen).toEqual([undefined, ["other"]]);
+	expect(sections).toEqual({ ...discovery, other: "fixture" });
 	expect(event.systemPromptOptions.model).toBe(model);
 });
 
@@ -287,6 +291,125 @@ test("uses native section identity when prompt text includes a storage-tag examp
 		sessionManager: { buildSessionProjection: () => ({ messages: [] }) },
 	} as unknown as Parameters<typeof composition.getEffectivePrompt>[0];
 	expect(composition.getEffectivePrompt(ctx)).toBe(prompt);
+});
+
+// Allowlist changes affect native discovery independently of predicate-only declaration filtering.
+test("filters and restores native discovery and declaration deltas without a Suite prompt", () => {
+	// Arrange
+	const { pi } = createPi();
+	const composition = getPromptComposition(pi);
+	let restricted = false;
+	const docs = "mcp__docs__search";
+	const privateTool = "mcp__private__search";
+	const view = {
+		isActive: () => true,
+		filtersDiscoverySections: () => restricted,
+		isToolAllowed: (name: string) => name === docs,
+		isNamespaceVisible: (name: string) => name === "mcp__docs",
+	};
+	const mcp =
+		"<mcp_servers>\n- mcp__docs (codemode)\n- mcp__private (tool_search)\n</mcp_servers>";
+	const codemode = `<codemode>\nTools scripts can call: ${docs}, ${privateTool}\n</codemode>`;
+	const first = {
+		role: "system" as const,
+		content: "",
+		sections: { mcp_servers: mcp, codemode },
+		toolsAdded: [docs, privateTool].map((name) => ({ name, description: "" })),
+		timestamp: 1,
+	};
+	const removal = {
+		role: "system" as const,
+		content: "",
+		toolsRemoved: [{ name: privateTool }, { name: docs }],
+		timestamp: 2,
+	};
+	const deniedRemoval = {
+		...removal,
+		toolsRemoved: [{ name: privateTool }],
+		timestamp: 3,
+	};
+	const allowedRemoval = {
+		...removal,
+		toolsRemoved: [{ name: docs }],
+		timestamp: 4,
+	};
+	const messages = [
+		first,
+		removal,
+		deniedRemoval,
+		allowedRemoval,
+	] as AgentMessage[];
+	const ctx = {
+		getSystemPrompt: () => mcp,
+		sessionManager: { buildSessionProjection: () => ({ messages }) },
+	} as unknown as Parameters<typeof composition.getEffectivePrompt>[0];
+	composition.setToolPolicyView(view);
+	// Act
+	const original = composition.present(messages);
+	restricted = true;
+	const projected = composition.present(messages);
+	const effective = composition.getEffectivePrompt(ctx);
+	restricted = false;
+	const restored = composition.present(messages);
+	const restoredPrompt = composition.getEffectivePrompt(ctx);
+	// Assert
+	expect(original[0]).toMatchObject({
+		sections: { mcp_servers: mcp, codemode },
+		toolsAdded: [{ name: docs }],
+	});
+	expect(original[1]).toMatchObject({ toolsRemoved: [{ name: docs }] });
+	expect(original[2]).not.toHaveProperty("toolsRemoved");
+	expect(original[3]).toBe(allowedRemoval);
+	expect(projected[0]).toMatchObject({ toolsAdded: [{ name: docs }] });
+	expect(projected[1]).toMatchObject({ toolsRemoved: [{ name: docs }] });
+	expect(projected[2]).not.toHaveProperty("toolsRemoved");
+	expect(effective.match(/mcp__private\w*/g)).toBeNull();
+	expect(effective.match(/<\w+>/g)).toEqual(["<mcp_servers>", "<codemode>"]);
+	expect(restored).toEqual(original);
+	expect(restoredPrompt.match(/^- mcp__private\b/gm)).toEqual([
+		"- mcp__private",
+	]);
+	expect(first.toolsAdded.map(({ name }) => name)).toEqual([docs, privateTool]);
+	expect(removal.toolsRemoved.map(({ name }) => name)).toEqual([
+		privateTool,
+		docs,
+	]);
+	expect(first.sections).toEqual({ mcp_servers: mcp, codemode });
+});
+
+// A historical Suite rendering may contain a second, formerly opaque discovery copy.
+test("filters embedded discovery without changing the historical Suite section", () => {
+	// Arrange
+	const composition = getPromptComposition(createPi().pi);
+	const stored =
+		"<agent_suite>\n\n<mcp_servers>\n- mcp__private (codemode)\n</mcp_servers>\n</agent_suite>";
+	const messages: AgentMessage[] = [
+		{
+			role: "system",
+			content: "",
+			sections: { agent_suite: stored },
+			timestamp: 1,
+		},
+	];
+	let discoveryRestricted = true;
+	composition.setToolPolicyView({
+		isActive: () => true,
+		filtersDiscoverySections: () => discoveryRestricted,
+		isNamespaceVisible: () => false,
+		isToolAllowed: () => false,
+	});
+	// Act
+	const result = getCurrentSystemMessage(composition.present(messages));
+	discoveryRestricted = false;
+	const restored = getCurrentSystemMessage(composition.present(messages));
+	// Assert
+	expect(result?.sections?.["agent_suite"]?.match(/<\w+>/g)).toBeNull();
+	expect(restored?.sections?.["agent_suite"]?.match(/<\w+>/g)).toEqual([
+		"<mcp_servers>",
+	]);
+	expect(getCurrentSystemMessage(messages)?.sections?.["agent_suite"]).toBe(
+		stored,
+	);
 });
 
 test("retires independently loaded composition on session shutdown", () => {

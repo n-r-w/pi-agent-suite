@@ -5,6 +5,7 @@ This roadmap lists specifications and issues whose implementation is not complet
 - [ ] [Repeated compaction can corrupt retained context](issues/repeated-compaction-retained-context/)
 - [ ] [Agent retry drops partial response from model context](issues/agent-retry-drops-partial-response/)
 - [ ] [Subagent feedback is not reconciled](issues/subagent-feedback-not-reconciled/)
+- [x] [Native Pi MCP tool-policy compatibility and actionable diagnostics](issues/native-mcp-tool-policy/)
 
 ## Potential improvements
 

@@ -13,14 +13,17 @@ import { getAgentRuntimeComposition } from "../../shared/agent-runtime-compositi
 import { resolveThinkingLevel } from "../../shared/model-settings";
 import type { ReasoningLevel } from "../../shared/reasoning-levels";
 import { buildSelectedAgentContribution } from "../../shared/selected-agent-contribution";
-import { resolveToolPolicy } from "../../shared/tool-policy";
 import { resolveWorkflowPolicy } from "../../shared/workflow-policy";
 import { resolveAgentModel } from "./agent-policy";
 import { errorMessage } from "./error-message";
 import type { LaunchGate } from "./launch-gate";
+import { classifyCurrentToolPolicy } from "./startup-tool-policy";
 
 /** CLI flag that runs one subagent definition in a process without a Pi parent. */
 export const LAUNCHED_SUBAGENT_FLAG = "subagent";
+
+/** Policy owner that holds the standalone catalog closed during discovery. */
+export const LAUNCHED_SUBAGENT_PENDING_TOOL_OWNER = "pending-startup";
 
 /**
  * Registers flag `--subagent` and shares its value through the composition.
@@ -39,19 +42,24 @@ export function registerLaunchedSubagentFlag(pi: ExtensionAPI): void {
 	});
 }
 
-/**
- * Applies the definition named by `--subagent` to the session and fills the selected-agent slot.
- * When Pi cannot apply it, the gate reports the reason and ends the process.
- */
+/** Definition and complete policy preserved across the Pi startup barrier. */
+export interface PendingLaunchedSubagent {
+	/** Definition read during session start. */
+	readonly agent: AgentDefinition;
+	/** Original patterns to revalidate after MCP discovery. */
+	readonly patterns: readonly string[];
+}
+
+/** Applies a local policy immediately or stages a native MCP policy for resource discovery. */
 export async function applyLaunchedSubagent(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	gate: LaunchGate,
-): Promise<void> {
+): Promise<PendingLaunchedSubagent | undefined> {
 	const composition = getAgentRuntimeComposition(pi);
 	const agentId = composition.getLaunchedSubagentId();
 	if (agentId === undefined) {
-		return;
+		return undefined;
 	}
 
 	const agentFlag = composition.getAgentFlagId();
@@ -60,17 +68,77 @@ export async function applyLaunchedSubagent(
 			ctx,
 			`--agent ${agentFlag} and --subagent ${agentId} name two agents; use one flag`,
 		);
-		return;
+		return undefined;
 	}
 
+	try {
+		const found = await findLaunchedDefinition(pi, ctx, agentId);
+		if ("issue" in found) {
+			gate.fail(ctx, found.issue);
+			return undefined;
+		}
+		const { agent } = found;
+		const patterns = agent.tools;
+		const result =
+			patterns === undefined
+				? undefined
+				: classifyCurrentToolPolicy(pi, patterns);
+		if (result?.kind === "needs_native_mcp" && patterns !== undefined) {
+			return { agent, patterns };
+		}
+		if (result?.kind === "invalid" || result?.kind === "unmatched") {
+			gate.fail(ctx, formatLaunchedSubagentIssue(agent, result.issue));
+			return undefined;
+		}
+		await applyResolvedLaunchedSubagent(gate, {
+			pi,
+			ctx,
+			agent,
+			tools: result?.kind === "matched" ? result.tools : undefined,
+		});
+	} catch (error) {
+		gate.fail(ctx, `--subagent ${agentId}: ${errorMessage(error)}`);
+	}
+	return undefined;
+}
+
+/** Formats policy failures for the standalone flag; the gate supplies the stderr prefix. */
+export function formatLaunchedSubagentIssue(
+	agent: AgentDefinition,
+	issue: string,
+): string {
+	const provenance = agent.filePath ? ` (${agent.filePath})` : "";
+	return `--subagent ${agent.id}${provenance}: ${issue}`;
+}
+
+/** Inputs after the standalone tool policy has been strictly resolved. */
+interface ResolvedLaunchedSubagent {
+	/** Pi extension API for publishing the selection. */
+	readonly pi: ExtensionAPI;
+	/** Session context used for model and credential lookups. */
+	readonly ctx: ExtensionContext;
+	/** Definition selected by the flag. */
+	readonly agent: AgentDefinition;
+	/** Catalog names matching the definition, or undefined for no policy. */
+	readonly tools: readonly string[] | undefined;
+	/** Lifetime of a launch staged for discovery. */
+	readonly signal?: AbortSignal;
+}
+
+/** Applies model, thinking, and the selected definition after strict tool validation. */
+export async function applyResolvedLaunchedSubagent(
+	gate: LaunchGate,
+	launch: ResolvedLaunchedSubagent,
+): Promise<void> {
+	const { ctx, agent, signal } = launch;
 	let issue: string | undefined;
 	try {
-		issue = await applyNamedDefinition(pi, ctx, agentId);
+		issue = await applyDefinition(launch);
 	} catch (error) {
-		issue = `--subagent ${agentId}: ${errorMessage(error)}`;
+		issue = errorMessage(error);
 	}
-	if (issue !== undefined) {
-		gate.fail(ctx, issue);
+	if (issue !== undefined && !signal?.aborted) {
+		gate.fail(ctx, `--subagent ${agent.id}: ${issue}`);
 	}
 }
 
@@ -91,20 +159,6 @@ export function failLaunchWhenDisabled(
 		ctx,
 		`--subagent ${agentId}: run-subagent is disabled by its configuration${cause}`,
 	);
-}
-
-/** Finds and applies the definition that `--subagent` names, and returns why the launch fails, if it does. */
-async function applyNamedDefinition(
-	pi: ExtensionAPI,
-	ctx: ExtensionContext,
-	agentId: string,
-): Promise<string | undefined> {
-	const found = await findLaunchedDefinition(pi, ctx, agentId);
-	if ("issue" in found) {
-		return found.issue;
-	}
-	const issue = await applyDefinition(pi, ctx, found.agent);
-	return issue === undefined ? undefined : `--subagent ${agentId}: ${issue}`;
 }
 
 /** Finds the definition of a launched subagent, or names why the ID cannot run. */
@@ -140,25 +194,17 @@ async function findLaunchedDefinition(
 	return { agent };
 }
 
-/** Applies policies, model, and thinking, and returns the first issue without a partial change. */
-async function applyDefinition(
-	pi: ExtensionAPI,
-	ctx: ExtensionContext,
-	agent: AgentDefinition,
-): Promise<string | undefined> {
+/** Applies resolved tools and workflows with model and thinking settings. */
+async function applyDefinition({
+	pi,
+	ctx,
+	agent,
+	tools,
+	signal,
+}: ResolvedLaunchedSubagent): Promise<string | undefined> {
 	const workflows = resolveWorkflowPolicy(agent.workflows);
 	if (workflows.kind === "error") {
 		return workflows.issue;
-	}
-	const tools =
-		agent.tools === undefined
-			? undefined
-			: resolveToolPolicy(
-					agent.tools,
-					pi.getAllTools().map((tool) => tool.name),
-				);
-	if (tools !== undefined && "issue" in tools) {
-		return tools.issue;
 	}
 
 	// Model and thinking follow the rules that run-subagent applies to a child.
@@ -168,11 +214,17 @@ async function applyDefinition(
 	}
 	const { model, thinking } = target;
 	const credentialIssue = await findCredentialIssue(ctx, model);
+	if (signal?.aborted) {
+		return undefined;
+	}
 	if (credentialIssue !== undefined) {
 		return credentialIssue;
 	}
 	if (!isSameModel(ctx.model, model) && !(await pi.setModel(model))) {
 		return `model ${model.provider}/${model.id} could not be applied`;
+	}
+	if (signal?.aborted) {
+		return undefined;
 	}
 	if (pi.getThinkingLevel() !== thinking) {
 		pi.setThinkingLevel(thinking);
@@ -181,9 +233,16 @@ async function applyDefinition(
 		}
 	}
 
-	getAgentRuntimeComposition(pi).setSelectedAgentContribution(
+	const composition = getAgentRuntimeComposition(pi);
+	if (signal !== undefined) {
+		composition.setRestrictiveToolPatterns(
+			LAUNCHED_SUBAGENT_PENDING_TOOL_OWNER,
+			undefined,
+		);
+	}
+	composition.setSelectedAgentContribution(
 		buildSelectedAgentContribution(agent, {
-			...(tools === undefined ? {} : { tools: tools.tools }),
+			...(tools === undefined ? {} : { tools }),
 			workflows: workflows.policy,
 		}),
 	);

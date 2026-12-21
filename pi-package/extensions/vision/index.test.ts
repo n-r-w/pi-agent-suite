@@ -58,6 +58,7 @@ function createPi(activeTools: string[] = ["read"]): ExtensionAPI & {
 				tools.push(tool);
 			}
 		},
+		getAllTools: () => [{ name: "read" }, ...tools],
 		getActiveTools: () => [...activeTools],
 		setActiveTools: (names: string[]) => {
 			activeTools.splice(0, activeTools.length, ...names);
@@ -477,6 +478,7 @@ function createBackgroundVisionPi(): {
 			sentMessages.push({ message, options });
 			notifyWaiters();
 		},
+		getAllTools: () => [{ name: "read" }, ...tools],
 		getActiveTools: () => [...activeTools],
 		setActiveTools: (names: string[]) => {
 			activeTools.splice(0, activeTools.length, ...names);

@@ -22,6 +22,7 @@ import {
 	projectionSavedTokensFromStatus,
 } from "../../shared/context-projection-status";
 import {
+	SUBAGENT_AGENT_FILE_ENV,
 	SUBAGENT_AGENT_ID_ENV,
 	SUBAGENT_DEPTH_ENV,
 	SUBAGENT_OWNER_SESSION_ENV,
@@ -30,6 +31,10 @@ import {
 	SUBAGENT_TOOL_PATTERNS_ENV,
 	SUBAGENT_WORKFLOW_IDS_ENV,
 } from "../../shared/subagent-environment";
+import {
+	canPatternMatchNativeMcp,
+	formatAgentToolPolicyIssue,
+} from "../../shared/tool-policy";
 import { isPiUsageEntry } from "../../shared/usage-events";
 import {
 	readField,
@@ -68,7 +73,10 @@ import { parseConversationSessionEntry } from "./session-entry-validation";
 import { resolveWorkingDirectory } from "./working-directory";
 
 const PROMPT_COMMAND_ID = "prompt";
+/** External IPC deadline for ordinary worker launches. */
 const WORKER_READY_TIMEOUT_MS = 10_000;
+/** Leaves room for the native MCP discovery deadline inside the worker. */
+const WORKER_NATIVE_MCP_READY_TIMEOUT_MS = 20_000;
 
 interface RpcPending {
 	readonly command: "prompt" | "steer" | "get_entries";
@@ -104,6 +112,10 @@ interface PromptRpcCommand {
 interface InvocationHandle {
 	readonly acceptance: InvocationAcceptance;
 	readonly agentId: string;
+	/** Parent-resolved file provenance for startup diagnostics. */
+	readonly agentFilePath: string | undefined;
+	/** True only when the launch deliberately disabled Pi native MCP. */
+	readonly nativeMcpDisabled: boolean;
 	readonly ownerRuntimeLeaseId?: string;
 	readonly launchDepth: number;
 	readonly process: ChildProcess;
@@ -261,21 +273,11 @@ export class InvocationSupervisor implements InvocationControl {
 						},
 						signal,
 					),
-				prompt: async (handle, onAccepted) => {
-					await awaitWithSignal(
-						this.sendRpc(handle, {
-							id: PROMPT_COMMAND_ID,
-							command: "prompt",
-							message: normalizeChildPrompt(request.prompt),
-							onAccepted: () => {
-								acceptedHandle = handle;
-								onAccepted();
-							},
-						}),
-						signal,
-					);
-					return handle.acceptance;
-				},
+				prompt: (handle, onAccepted) =>
+					this.acceptWorkerPrompt(handle, request, () => {
+						acceptedHandle = handle;
+						onAccepted();
+					}),
 				stop: (handle) => this.stopHandle(handle),
 				recordAttempt: this.options.recordChildStartupAttempt,
 			});
@@ -288,6 +290,27 @@ export class InvocationSupervisor implements InvocationControl {
 			}
 			throw error;
 		}
+	}
+
+	/** Holds first-prompt acceptance open to errors from Pi hooks after IPC readiness. */
+	private async acceptWorkerPrompt(
+		handle: InvocationHandle,
+		request: NewInvocationRequest,
+		onAccepted: () => void,
+	): Promise<InvocationAcceptance> {
+		await awaitWithSignal(
+			Promise.race([
+				handle.startupFailure,
+				this.sendRpc(handle, {
+					id: PROMPT_COMMAND_ID,
+					command: "prompt",
+					message: normalizeChildPrompt(request.prompt),
+					onAccepted,
+				}),
+			]),
+			request.signal,
+		);
+		return handle.acceptance;
 	}
 
 	/** Launches one package-loaded worker without submitting a provider prompt. */
@@ -332,8 +355,16 @@ export class InvocationSupervisor implements InvocationControl {
 						this.options.bridge.waitUntilReady(
 							handle.acceptance.runtimeLeaseId,
 						),
-						WORKER_READY_TIMEOUT_MS,
-						"worker Pi did not establish Node IPC",
+						request.launchConfiguration?.toolPatterns?.some(
+							canPatternMatchNativeMcp,
+						)
+							? WORKER_NATIVE_MCP_READY_TIMEOUT_MS
+							: WORKER_READY_TIMEOUT_MS,
+						formatAgentToolPolicyIssue(
+							handle.agentId,
+							handle.agentFilePath,
+							"worker startup timed out before reporting IPC readiness",
+						),
 					),
 					handle.startupFailure,
 				]),
@@ -401,6 +432,8 @@ export class InvocationSupervisor implements InvocationControl {
 					: { contextWindow: launch.runtimeFacts.contextWindow }),
 			},
 			agentId: request.agentId,
+			agentFilePath: launch?.agentFilePath,
+			nativeMcpDisabled: launch?.nativeMcpDisabled === true,
 			...(request.ownerRuntimeLeaseId === undefined
 				? {}
 				: { ownerRuntimeLeaseId: request.ownerRuntimeLeaseId }),
@@ -456,6 +489,9 @@ export class InvocationSupervisor implements InvocationControl {
 				? {}
 				: { [SUBAGENT_ROOT_SESSION_ID_ENV]: this.options.rootSessionId }),
 			[SUBAGENT_AGENT_ID_ENV]: request.agentId,
+			...(launch?.agentFilePath === undefined
+				? {}
+				: { [SUBAGENT_AGENT_FILE_ENV]: launch.agentFilePath }),
 			[SUBAGENT_DEPTH_ENV]: String(launch?.depth ?? 0),
 			...(launch?.toolPatterns === undefined
 				? {}
@@ -707,14 +743,11 @@ export class InvocationSupervisor implements InvocationControl {
 	private handleRpcEvent(handle: InvocationHandle, value: unknown): void {
 		const type = readString(value, "type");
 		this.updatePresentationState(handle, value);
-		if (type === "extension_error" && !handle.accepted) {
-			const startupError = readString(value, "error");
-			if (startupError !== undefined) {
-				handle.rejectStartupFailure(
-					new InvocationStartError("start_failed", startupError),
-				);
-				return;
-			}
+		if (
+			type === "extension_error" &&
+			this.handleStartupExtensionError(handle, value)
+		) {
+			return;
 		}
 		if (type === "response") {
 			this.handleRpcResponse(handle, value);
@@ -744,6 +777,30 @@ export class InvocationSupervisor implements InvocationControl {
 			handle,
 			handle.completion.handleSessionEvent(value),
 		);
+	}
+
+	/** Rejects startup errors except the expected MCP registration error under --no-mcp. */
+	private handleStartupExtensionError(
+		handle: InvocationHandle,
+		value: unknown,
+	): boolean {
+		if (handle.accepted) {
+			return false;
+		}
+		if (
+			handle.nativeMcpDisabled &&
+			readString(value, "event") === "register_mcp_server"
+		) {
+			return true;
+		}
+		const startupError = readString(value, "error");
+		if (startupError === undefined) {
+			return false;
+		}
+		const failure = new InvocationStartError("start_failed", startupError);
+		handle.rejectStartupFailure(failure);
+		this.rejectPending(handle, failure);
+		return true;
 	}
 
 	/** Updates transient, status, and notification presentation state from one child event. */

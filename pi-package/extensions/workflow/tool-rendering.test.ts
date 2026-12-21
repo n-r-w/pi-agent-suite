@@ -107,6 +107,9 @@ async function createFixture(
 		getFlag(): undefined {
 			return undefined;
 		},
+		getAllTools() {
+			return [...tools];
+		},
 		getActiveTools() {
 			return [...activeTools];
 		},

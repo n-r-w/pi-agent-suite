@@ -4,6 +4,7 @@ import { createModel } from "../../../test/extensions/convene-council/support/mo
 import {
 	CHILD_AGENT_PROCESS_ENV,
 	CHILD_AGENT_PROCESS_ENV_VALUE,
+	COUNCIL_TOOL_ALLOWLIST_ENV,
 } from "../../shared/child-agent-environment";
 import {
 	buildChildParticipantStartup,
@@ -27,14 +28,14 @@ function createRuntime(): ParticipantRuntime {
 }
 
 /** Creates the minimal tool registry used by tool-policy tests. */
-function createPi(toolNames: readonly string[]) {
+function createPi(toolNames: readonly string[], hiddenTool?: string) {
 	return {
 		getAllTools: (): ToolInfo[] =>
 			toolNames.map((name) => ({
 				name,
 				description: name,
 				parameters: {},
-				exposure: "direct",
+				exposure: name === hiddenTool ? "hidden" : "direct",
 				sourceInfo: {
 					path: `<test:${name}>`,
 					source: "test",
@@ -49,49 +50,69 @@ describe("convene-council child startup", () => {
 	test.each([
 		{
 			tools: undefined,
-			allowed: "read",
-			excluded:
-				"mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource",
+			allowed: ["read"],
+			excluded: "codemode,tool_search",
+			nativeMcpDisabled: true,
 		},
 		{
 			tools: [],
-			allowed: "read",
-			excluded:
-				"mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource",
+			allowed: ["read"],
+			excluded: "codemode,tool_search",
+			nativeMcpDisabled: true,
 		},
 		{
 			tools: ["codemode"],
-			allowed: "read,codemode",
-			excluded:
-				"mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource",
+			allowed: ["read", "codemode"],
+			excluded: "tool_search",
+			nativeMcpDisabled: true,
 		},
 		{
 			tools: ["codemode", "mcp__fixture__echo"],
-			allowed: "read,codemode,mcp__fixture__echo",
+			allowed: ["read", "codemode", "mcp__fixture__echo"],
 			excluded:
-				"list_mcp_resources,list_mcp_resource_templates,read_mcp_resource",
+				"list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,tool_search",
+			nativeMcpDisabled: false,
 		},
 		{
 			tools: ["codemode", "list_mcp_resources"],
-			allowed: "read,codemode,list_mcp_resources",
-			excluded: "mcp__*,list_mcp_resource_templates,read_mcp_resource",
+			allowed: ["read", "codemode", "list_mcp_resources"],
+			excluded:
+				"mcp__*,list_mcp_resource_templates,read_mcp_resource,tool_search",
+			nativeMcpDisabled: false,
 		},
 	])("restricts native MCP tools for $allowed", ({
 		tools,
 		allowed,
 		excluded,
+		nativeMcpDisabled,
 	}) => {
-		expect(
-			resolveCouncilToolArgsForNames({ ...baseConfig, tools }, [
-				"read",
-				"codemode",
-				"mcp__fixture__echo",
-				"mcp__fixture__other",
-				"list_mcp_resources",
-				"list_mcp_resource_templates",
-				"read_mcp_resource",
-			]),
-		).toEqual({ args: ["--tools", allowed, "--exclude-tools", excluded] });
+		// The exact plan drives Pi's isolation flags and the child allowlist.
+		// Arrange.
+		const names = [
+			"read",
+			"codemode",
+			"mcp__fixture__echo",
+			"mcp__fixture__other",
+			"list_mcp_resources",
+			"list_mcp_resource_templates",
+			"read_mcp_resource",
+		];
+		// Act.
+		const plan = resolveCouncilToolArgsForNames(
+			{ ...baseConfig, tools },
+			names,
+		);
+		// Assert.
+		expect(plan).toEqual({
+			allowedTools: allowed,
+			args: [
+				...(nativeMcpDisabled ? ["--no-mcp"] : []),
+				"--tools",
+				allowed.join(","),
+				"--exclude-tools",
+				excluded,
+			],
+		});
 	});
 	test("preserves reproducible extension flags and documented Pi environment", () => {
 		// Purpose: child startup must use direct CLI/env inputs instead of inferred source metadata.
@@ -147,6 +168,7 @@ describe("convene-council child startup", () => {
 		expect(startup).toEqual({
 			env: {
 				[CHILD_AGENT_PROCESS_ENV]: CHILD_AGENT_PROCESS_ENV_VALUE,
+				[COUNCIL_TOOL_ALLOWLIST_ENV]: '["read"]',
 				PI_CODING_AGENT_DIR: "/tmp/pi-agent",
 			},
 			args: [
@@ -168,10 +190,11 @@ describe("convene-council child startup", () => {
 				"--no-themes",
 				"-e",
 				"./pi-package",
+				"--no-mcp",
 				"--tools",
 				"read",
 				"--exclude-tools",
-				"mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource",
+				"codemode,tool_search",
 			],
 		});
 	});
@@ -208,7 +231,7 @@ describe("convene-council child startup", () => {
 			buildChildParticipantStartup({
 				plan: { extensionArgs: [], env: {} },
 				config: baseConfig,
-				pi: createPi(["grep"]),
+				pi: createPi(["read", "grep"], "read"),
 				runtime: createRuntime(),
 				sessionFile: "/tmp/session/llm1.jsonl",
 				sessionDir: "/tmp/session",
@@ -222,6 +245,11 @@ describe("convene-council child startup", () => {
 		}> = [
 			{ tools: ["*"], issue: "full wildcard * is not allowed" },
 			{
+				tools: ["a,b"],
+				issue:
+					"tool pattern a,b cannot be combined with native MCP child catalog isolation",
+			},
+			{
 				tools: ["missing*"],
 				issue: "tool pattern missing* did not match any available tool",
 			},
@@ -232,7 +260,7 @@ describe("convene-council child startup", () => {
 				buildChildParticipantStartup({
 					plan: { extensionArgs: [], env: {} },
 					config: { ...baseConfig, tools: testCase.tools },
-					pi: createPi(["read"]),
+					pi: createPi(["read", "a,b"]),
 					runtime: createRuntime(),
 					sessionFile: "/tmp/session/llm1.jsonl",
 					sessionDir: "/tmp/session",

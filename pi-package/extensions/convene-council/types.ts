@@ -28,9 +28,20 @@ export interface ConveneCouncilDependencies {
 	readonly env?: NodeJS.ProcessEnv | undefined;
 }
 
+/** Reproducible parent extension loading and Pi environment settings. */
 export interface ChildStartupPlan {
+	/** Parent CLI flags that affect child extension loading. */
 	readonly extensionArgs: readonly string[];
+	/** Explicit Pi environment settings forwarded to the child. */
 	readonly env: Record<string, string>;
+}
+
+/** One parent-validated tool ceiling for participant metadata, CLI isolation, and runtime policy. */
+export interface ParticipantToolPlan {
+	/** Exact usable tool names, including the mandatory read tool. */
+	readonly allowedTools: readonly string[];
+	/** Pi CLI flags implementing native catalog isolation. */
+	readonly args: readonly string[];
 }
 
 export interface ParticipantRunner {
@@ -41,18 +52,31 @@ export interface ParticipantRunner {
 	dispose(): Promise<void>;
 }
 
+/** Creates a runner for one participant's model, session, and tool ceiling. */
 export type ParticipantRunnerFactory = (options: {
+	/** Identity used in council progress. */
 	readonly participantId: ParticipantId;
+	/** Selected model and thinking level. */
 	readonly runtime: ParticipantRuntime;
+	/** File containing the participant's conversation. */
 	readonly sessionFile: string;
+	/** Directory owned by the participant session. */
 	readonly sessionDir: string;
+	/** System prompt prepared by the parent. */
 	readonly systemPrompt: string;
+	/** Council configuration for this run. */
 	readonly config: ConveneCouncilConfig;
+	/** Reproducible settings shared by participants. */
 	readonly startupPlan: ChildStartupPlan;
-	readonly toolArgs: readonly string[];
+	/** Exact tool ceiling and its Pi CLI representation. */
+	readonly toolPlan: ParticipantToolPlan;
+	/** Schemas of the tools permitted by the plan. */
 	readonly tools: readonly Tool[];
+	/** Parent project and model registry context. */
 	readonly ctx: CouncilContext;
+	/** Task lifetime. */
 	readonly signal: AbortSignal | undefined;
+	/** Receives RPC progress and usage events. */
 	readonly onSessionEvent?: (event: unknown) => void;
 }) => Promise<ParticipantRunner>;
 
@@ -94,19 +118,39 @@ export interface CouncilContext extends ExtensionContext {
 	readonly model: Model<Api> | undefined;
 }
 
+/** Outcome of waiting for and reading the live native MCP catalog. */
+export type CouncilNativeMcpRefreshResult =
+	| { readonly status: "settled"; readonly tools: readonly ToolInfo[] }
+	| { readonly status: "timed_out"; readonly issue: string }
+	| { readonly status: "aborted" };
+
+/** Dependencies and submission-time inputs for one council invocation. */
 export interface ExecuteConveneCouncilOptions {
 	readonly createParticipantRunner: ParticipantRunnerFactory;
 	readonly resolveStartupPlan: () =>
 		| ChildStartupPlan
 		| { readonly issue: string };
+	/** Identity used by progress reporting. */
 	readonly toolCallId: string;
+	/** Question and dispatch options provided by the caller. */
 	readonly params: ConveneCouncilParams;
+	/** Task lifetime, independent of the caller after backgrounding. */
 	readonly signal: AbortSignal | undefined;
+	/** Parent execution context. */
 	readonly ctx: CouncilContext;
+	/** Parent thinking level at submission. */
 	readonly currentThinkingLevel: unknown;
+	/** Project context captured at submission. */
 	readonly contextFiles: readonly ProjectContextFile[];
+	/** Optional shared project knowledge. */
 	readonly knowledgeBlock?: string;
+	/** Tool catalog captured at submission. */
 	readonly availableTools: readonly ToolInfo[];
+	/** Waits for and refreshes native MCP tools without replacing local tools. */
+	readonly refreshNativeMcpTools?: (
+		patterns: readonly string[],
+		signal?: AbortSignal,
+	) => Promise<CouncilNativeMcpRefreshResult>;
 	readonly recordCost: (message: AssistantMessage) => void;
 	readonly onUpdate?: (partial: AgentToolResult<unknown>) => void;
 }

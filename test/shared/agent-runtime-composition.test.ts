@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	createEventBus,
+	type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import type * as RuntimeCompositionModule from "../../pi-package/shared/agent-runtime-composition";
 import { adaptPromptHandler } from "../support/prompt-handlers";
 
@@ -32,6 +35,9 @@ function createCompositionApiFake(
 		getActiveTools() {
 			return [];
 		},
+		getAllTools() {
+			return [];
+		},
 		setActiveTools() {},
 	} as unknown as ExtensionAPI;
 
@@ -59,6 +65,50 @@ async function importIsolatedRuntimeCompositionModule(
 		`${moduleUrl}?runtime-composition-test=${isolateId}-${Date.now()}`
 	)) as typeof RuntimeCompositionModule;
 }
+
+// Independent startup producers share an epoch barrier, including across module loads.
+test("supersedes startup decisions across producers and invalidates on reload", async () => {
+	// Arrange
+	const bus = createEventBus();
+	const { pi } = createCompositionApiFake(bus);
+	const firstModule =
+		await importIsolatedRuntimeCompositionModule("startup-first");
+	const secondModule =
+		await importIsolatedRuntimeCompositionModule("startup-second");
+	const first = firstModule.getAgentRuntimeComposition(pi);
+	const second = secondModule.getAgentRuntimeComposition(
+		createCompositionApiFake(bus).pi,
+	);
+	const original = Promise.resolve({ status: "ready" as const });
+	const latest = Promise.resolve({ status: "fallback" as const });
+	// Act and assert: a superseded producer cannot overwrite the current decision.
+	const old = first.allocateStartupDecisionEpoch();
+	first.registerStartupDecision(old, original);
+	expect(second.getPendingStartupDecision()).toBe(original);
+	const current = second.allocateStartupDecisionEpoch();
+	expect(first.getPendingStartupDecision()).toBeUndefined();
+	second.registerStartupDecision(current, latest);
+	first.registerStartupDecision(old, original);
+	expect(await first.getPendingStartupDecision()).toEqual({
+		status: "fallback",
+	});
+	const thirdPi = createCompositionApiFake(bus).pi;
+	const third = firstModule.getAgentRuntimeComposition(thirdPi);
+	third.registerStartupDecision(
+		third.allocateStartupDecisionEpoch(),
+		Promise.resolve({ status: "cancelled" }),
+	);
+	expect(await second.getPendingStartupDecision()).toEqual({
+		status: "cancelled",
+	});
+	secondModule.markAgentRuntimeCompositionStale(
+		createCompositionApiFake(bus).pi,
+	);
+	expect(first.getPendingStartupDecision()).toBeUndefined();
+	expect(
+		firstModule.getAgentRuntimeComposition(pi).getPendingStartupDecision(),
+	).toBeUndefined();
+});
 
 test("does not reuse stale runtime composition objects from previous reloads", async () => {
 	// Purpose: /reload must not reuse an older runtime composition object that lacks newly added methods.

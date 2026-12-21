@@ -1,5 +1,7 @@
 /** Identifies the selected agent inside a child Pi process. */
 export const SUBAGENT_AGENT_ID_ENV = "PI_SUBAGENT_AGENT_ID";
+/** Carries the absolute path of the selected agent definition into the child. */
+export const SUBAGENT_AGENT_FILE_ENV = "PI_SUBAGENT_AGENT_FILE";
 /** Carries the child process's root-relative delegation depth. */
 export const SUBAGENT_DEPTH_ENV = "PI_SUBAGENT_DEPTH";
 /** Carries the root Pi session identity without replacing the child's own session. */

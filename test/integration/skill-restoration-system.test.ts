@@ -30,12 +30,15 @@ interface SystemOutcome {
 function runScenario(mode: string): SystemOutcome {
 	const temp = createTempDir("skill-system-lifecycle-");
 	try {
+		const homeDir = join(temp.path, "home");
 		const env = {
 			...Object.fromEntries(
 				Object.entries(process.env).filter(
 					([key]) => !key.startsWith("PI_SUBAGENT_"),
 				),
 			),
+			HOME: homeDir,
+			USERPROFILE: homeDir,
 			PI_CODING_AGENT_DIR: join(temp.path, "agent"),
 			PI_AGENT_SUITE_DIR: join(temp.path, "suite"),
 		};

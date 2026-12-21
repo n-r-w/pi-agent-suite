@@ -4,13 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Tool } from "@earendil-works/pi-ai";
+import {
+	canPatternMatchNativeMcp,
+	classifyToolPolicy,
+	filterAvailableToolInfos,
+	isNativeMcpToolName,
+} from "../../shared/tool-policy";
 import { readConveneCouncilConfig } from "./config";
 import { ISSUE_PREFIX } from "./constants";
 import {
 	buildExternalCouncilContextPackage,
 	createParticipantState,
 } from "./context";
-import { parseThinking } from "./guards";
+import { formatError, parseThinking } from "./guards";
 import {
 	type CouncilProgressReporter,
 	type CouncilRunDetails,
@@ -47,6 +53,7 @@ import type {
 	ParticipantRunner,
 	ParticipantRunnerFactory,
 	ParticipantState,
+	ParticipantToolPlan,
 } from "./types";
 
 /** Executes the bounded two-participant council loop. */
@@ -61,6 +68,7 @@ export async function executeConveneCouncil({
 	contextFiles,
 	knowledgeBlock,
 	availableTools,
+	refreshNativeMcpTools,
 	recordCost,
 	onUpdate,
 }: ExecuteConveneCouncilOptions): Promise<AgentToolResult<unknown>> {
@@ -86,12 +94,22 @@ export async function executeConveneCouncil({
 		throw reportToolError(ctx, startupPlan.issue);
 	}
 
-	const toolArgs = resolveCouncilToolArgsForNames(
+	const catalog = await resolveCouncilCatalog(configResult.config.tools ?? [], {
+		availableTools,
+		...(refreshNativeMcpTools === undefined ? {} : { refreshNativeMcpTools }),
+		signal,
+		ctx,
+	});
+	if (catalog === undefined) {
+		return errorResult("participant request aborted");
+	}
+
+	const toolPlan = resolveCouncilToolArgsForNames(
 		configResult.config,
-		availableTools.map((tool) => tool.name),
+		catalog.map((tool) => tool.name),
 	);
-	if ("issue" in toolArgs) {
-		throw reportToolError(ctx, toolArgs.issue);
+	if ("issue" in toolPlan) {
+		throw reportToolError(ctx, toolPlan.issue);
 	}
 
 	const progress = createCouncilProgressReporter({
@@ -119,10 +137,63 @@ export async function executeConveneCouncil({
 		runtime: runtimeResult.runtime,
 		signal,
 		startupPlan,
-		toolArgs: toolArgs.args,
-		tools: selectParticipantTools(toolArgs.args, availableTools),
+		toolPlan,
+		tools: selectParticipantTools(toolPlan.allowedTools, catalog),
 		recordCost,
 	});
+}
+
+/** Reads the effective catalog, returning undefined when the native wait was cancelled. */
+async function resolveCouncilCatalog(
+	patterns: readonly string[],
+	{
+		availableTools,
+		refreshNativeMcpTools,
+		signal,
+		ctx,
+	}: Pick<
+		ExecuteConveneCouncilOptions,
+		"availableTools" | "refreshNativeMcpTools" | "signal" | "ctx"
+	>,
+): Promise<ExecuteConveneCouncilOptions["availableTools"] | undefined> {
+	const catalog = filterAvailableToolInfos(availableTools);
+	if (!patterns.some(canPatternMatchNativeMcp)) {
+		return catalog;
+	}
+	const initial = classifyToolPolicy(
+		patterns,
+		catalog.map((tool) => tool.name),
+	);
+	if (initial.kind === "invalid" || initial.kind === "unmatched") {
+		throw reportToolError(ctx, initial.issue);
+	}
+	if (refreshNativeMcpTools === undefined) {
+		return catalog;
+	}
+
+	let refreshed: Awaited<ReturnType<typeof refreshNativeMcpTools>>;
+	try {
+		refreshed = await refreshNativeMcpTools(patterns, signal);
+	} catch (error) {
+		if (signal?.aborted === true) {
+			return undefined;
+		}
+		throw reportToolError(
+			ctx,
+			`failed to refresh native MCP tools: ${formatError(error)}`,
+		);
+	}
+	if (refreshed.status === "aborted" || signal?.aborted === true) {
+		return undefined;
+	}
+	if (refreshed.status === "timed_out") {
+		throw reportToolError(ctx, refreshed.issue);
+	}
+	// Replace all native entries, including ones withdrawn since submission.
+	return [
+		...catalog.filter((tool) => !isNativeMcpToolName(tool.name)),
+		...refreshed.tools,
+	];
 }
 
 /** Creates temporary participant sessions, runs the council, and cleans every owned resource. */
@@ -188,7 +259,7 @@ async function createOwnedParticipantRunner(
 		),
 		config: options.config,
 		startupPlan: options.startupPlan,
-		toolArgs: options.toolArgs,
+		toolPlan: options.toolPlan,
 		tools: options.tools,
 		ctx: options.ctx,
 		signal: options.signal,
@@ -211,33 +282,18 @@ async function removeCouncilContextFile(path: string): Promise<void> {
 	await rm(path, { force: true });
 }
 
-/** Selects the concrete tool schemas sent to child participants from resolved CLI tool args. */
+/** Selects concrete schemas in the same order as the validated tool ceiling. */
 function selectParticipantTools(
-	toolArgs: readonly string[],
+	allowedTools: readonly string[],
 	availableTools: ExecuteConveneCouncilOptions["availableTools"],
 ): readonly Tool[] {
-	const toolsFlagIndex = toolArgs.indexOf("--tools");
-	const toolsValue =
-		toolsFlagIndex === -1 ? undefined : toolArgs[toolsFlagIndex + 1];
-	if (toolsValue === undefined) {
-		return [];
-	}
 	const toolsByName = new Map(availableTools.map((tool) => [tool.name, tool]));
-	return toolsValue
-		.split(",")
-		.filter((toolName) => toolName.length > 0)
-		.flatMap((toolName): Tool[] => {
-			const tool = toolsByName.get(toolName);
-			return tool === undefined
-				? []
-				: [
-						{
-							name: tool.name,
-							description: tool.description,
-							parameters: tool.parameters,
-						},
-					];
-		});
+	return allowedTools.flatMap((name): Tool[] => {
+		const tool = toolsByName.get(name);
+		return tool === undefined
+			? []
+			: [{ name, description: tool.description, parameters: tool.parameters }];
+	});
 }
 
 /** Runs council iterations sequentially because every pair depends on prior opinions. */
@@ -760,7 +816,7 @@ function reportToolError(
 	if (ctx.hasUI !== false) {
 		ctx.ui.notify(`${ISSUE_PREFIX} ${issue}`, "warning");
 	}
-	return new Error(issue);
+	return new Error(`convene_council: ${issue}`);
 }
 
 /** Creates a standard text result for logical council execution outcomes. */
@@ -819,18 +875,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
 }
 
+/** Inputs shared by both participant launches and owned by one council invocation. */
 interface OwnedParticipantsOptions {
+	/** Serialized caller context to write into the run's temporary file. */
 	readonly externalContextPackage: string;
+	/** Rules for this council invocation. */
 	readonly config: ConveneCouncilConfig;
+	/** Project context captured at submission. */
 	readonly contextFiles: ExecuteConveneCouncilOptions["contextFiles"];
 	readonly createParticipantRunner: ParticipantRunnerFactory;
+	/** Parent project and session context. */
 	readonly ctx: ExecuteConveneCouncilOptions["ctx"];
 	readonly progress: CouncilProgressReporter;
+	/** Question submitted to the council. */
 	readonly question: string;
+	/** Validated participant models and thinking levels. */
 	readonly runtime: CouncilRuntime;
+	/** Task lifetime. */
 	readonly signal: AbortSignal | undefined;
+	/** Reproducible child settings. */
 	readonly startupPlan: ChildStartupPlan;
-	readonly toolArgs: readonly string[];
+	/** Parent-validated CLI and runtime tool ceiling. */
+	readonly toolPlan: ParticipantToolPlan;
+	/** Schemas for the tools permitted by the plan. */
 	readonly tools: readonly Tool[];
 	readonly recordCost: ExecuteConveneCouncilOptions["recordCost"];
 }

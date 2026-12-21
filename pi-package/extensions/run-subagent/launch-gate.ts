@@ -40,17 +40,17 @@ export class LaunchGate {
 		return this.failedLaunch;
 	}
 
-	/** Runs one session start, holds input until it settles, and returns its own result. */
-	public run(session: () => Promise<void>): Promise<void> {
+	/** Runs session start without blocking Pi on continuation work in a later hook. */
+	public run<T>(
+		session: () => Promise<T>,
+		completion?: (result: T) => Promise<void> | undefined,
+	): Promise<T> {
 		this.failedLaunch = false;
 		const result = session();
 		// The first run also releases the gate that held input from before the session start.
 		this.current = result
-			.then(
-				() => undefined,
-				() => undefined,
-			)
-			.then(this.releaseInitial);
+			.then((value) => completion?.(value))
+			.then(this.releaseInitial, this.releaseInitial);
 		return result;
 	}
 

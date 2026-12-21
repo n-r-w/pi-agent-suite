@@ -386,6 +386,9 @@ async function createFakePi(): Promise<FakePi> {
 			});
 			fake.activeTools.push(tool.name);
 		},
+		getAllTools() {
+			return [{ name: "read" }, ...fake.tools];
+		},
 		getActiveTools() {
 			return [...fake.activeTools];
 		},
@@ -564,7 +567,11 @@ async function runStartLifecycleRecords(
 /** Invokes one captured lifecycle handler with an isolated branch. */
 async function runLifecycle(
 	fake: FakePi,
-	event: "session_start" | "session_tree" | "session_shutdown",
+	event:
+		| "session_start"
+		| "session_tree"
+		| "session_shutdown"
+		| "resources_discover",
 	branch: readonly unknown[] = [],
 	mode: ExtensionContext["mode"] = "tui",
 	projectedEntries = branch.map(projectVisibleEntry),
@@ -582,7 +589,9 @@ async function runLifecycle(
 			mode,
 			hasUI: mode === "tui" || mode === "rpc",
 			ui: fake.ui,
-			model: fake.model,
+			get model() {
+				return fake.model;
+			},
 			modelRegistry: fake.modelRegistry,
 			sessionManager: {
 				getBranch: () => branch,
@@ -2784,6 +2793,82 @@ describe("workflow extension lifecycle", () => {
 		expect(fake.model?.provider).toBe("openai-codex");
 		expect(fake.model?.id).toBe("gpt-5.6-luna");
 		expect(fake.thinkingLevel).toBe("medium");
+	});
+
+	// Startup must replay only after a successful or fallback decision, regardless of the producer.
+	test.each([
+		["main", "ready"],
+		["main", "fallback"],
+		["subagent", "ready"],
+		["subagent", "fatal"],
+		["main", "cancelled"],
+		["shutdown", "ready"],
+	] as const)("coordinates workflow replay with %s startup (%s)", async (producer, status) => {
+		// Arrange
+		await createSuite(modelYaml());
+		const seed = await createFakePi();
+		await runLifecycle(seed, "session_start");
+		await requireTool(seed, "workflow_activate").execute("activate", {
+			workflowId: "delivery",
+		});
+		const branch = savedBranch(seed);
+		const fake = await createFakePi();
+		if (fake.api === undefined) {
+			throw new Error("extension API missing");
+		}
+		const api = fake.api;
+		const composition = getAgentRuntimeComposition(api);
+		const agent = createModel("openai-codex", "gpt-5.6-luna");
+		if (producer === "subagent") {
+			composition.setLaunchedSubagentResolver(() => "agent");
+		}
+		const decision = Promise.withResolvers<{
+			status: "ready" | "fallback" | "fatal" | "cancelled";
+		}>();
+		composition.registerStartupDecision(
+			composition.allocateStartupDecisionEpoch(),
+			decision.promise,
+		);
+
+		// Act
+		await runLifecycle(fake, "session_start", branch);
+		expect(fake.modelSetCalls).toEqual([]);
+		expect(fake.appended).toEqual([]);
+		const discovery = runLifecycle(fake, "resources_discover", branch);
+		const selected = status === "ready" && producer !== "shutdown";
+		const shouldSync = selected || status === "fallback";
+		if (selected) {
+			await api.setModel(agent);
+			composition.setSelectedAgentContribution({
+				prompt: "agent",
+				agent: { id: "agent" },
+			});
+		}
+		if (producer === "shutdown") {
+			await runLifecycle(fake, "session_shutdown");
+		}
+		decision.resolve({ status });
+		await discovery;
+
+		// Assert
+		expect(fake.modelSetCalls.map(({ id }) => id)).toEqual([
+			...(selected ? [agent.id] : []),
+			...(shouldSync ? ["workflow-model"] : []),
+		]);
+		if (shouldSync) {
+			expect(fake.thinkingLevel).toBe("xhigh");
+			const callCount = fake.modelSetCalls.length;
+			composition.setSelectedAgentContribution({
+				prompt: "other",
+				agent: { id: "other" },
+			});
+			expect(fake.modelSetCalls).toHaveLength(callCount);
+			await runLifecycle(fake, "resources_discover", branch);
+			expect(fake.modelSetCalls).toHaveLength(callCount);
+		} else {
+			expect(fake.appended).toEqual([]);
+			expect(fake.messages).toEqual([]);
+		}
 	});
 
 	/**

@@ -74,11 +74,23 @@ function parentSession(): LogicalSession {
 }
 
 describe("effective callable-agent policy", () => {
-	test("rejects unknown child workflow policy before auth", async () => {
-		// Purpose: child workflow policy must fail before model auth or launch admission side effects.
-		// Input and expected output: Missing against Review rejects start and leaves auth call count at zero.
-		// Edge case: model and tool policy are otherwise valid, isolating workflow resolution order.
-		// Dependencies: shared workflow catalog publication and launch configuration resolution.
+	test.each([
+		{ policy: { workflows: ["Missing"] }, issue: "Missing" },
+		{
+			policy: { tools: ["*"] },
+			issue: "agent Worker (/tmp/Worker.md): full wildcard * is not allowed",
+		},
+		{
+			policy: { tools: ["mcp__docs__*", "+local"] },
+			issue:
+				"agent Worker (/tmp/Worker.md): tool pattern +local cannot be combined with native MCP child catalog isolation",
+		},
+	])("rejects invalid child policy before auth: $issue", async ({
+		policy,
+		issue,
+	}) => {
+		// Invalid child policies never reach authentication.
+		// Arrange
 		let authCalls = 0;
 		const pi = {
 			events: {},
@@ -91,7 +103,8 @@ describe("effective callable-agent policy", () => {
 				description: "Worker",
 				type: "subagent",
 				prompt: "Worker prompt",
-				workflows: ["Missing"],
+				filePath: "/tmp/Worker.md",
+				...policy,
 			},
 		];
 		const ctx = {
@@ -109,24 +122,25 @@ describe("effective callable-agent policy", () => {
 			},
 		};
 
-		await expect(
-			resolveLaunchConfiguration({
-				pi,
-				ctx: ctx as never,
-				agents,
-				supervisor: undefined,
-				request: {
-					owner: ROOT_OWNER,
-					sessionKey: {
-						ownerPiSessionId: ROOT_OWNER.ownerPiSessionId,
-						ownerLocalSessionId: 1,
-					},
-					agentId: "Worker",
-					taskName: "Worker task",
-					prompt: "work",
+		// Act
+		const launch = resolveLaunchConfiguration({
+			pi,
+			ctx: ctx as never,
+			agents,
+			supervisor: undefined,
+			request: {
+				owner: ROOT_OWNER,
+				sessionKey: {
+					ownerPiSessionId: ROOT_OWNER.ownerPiSessionId,
+					ownerLocalSessionId: 1,
 				},
-			}),
-		).rejects.toThrow("Missing");
+				agentId: "Worker",
+				taskName: "Worker task",
+				prompt: "work",
+			},
+		});
+		// Assert
+		await expect(launch).rejects.toThrow(issue);
 		expect(authCalls).toBe(0);
 	});
 
@@ -226,15 +240,19 @@ describe("effective callable-agent policy", () => {
 		}
 	});
 
-	test("reports only the unmatched child tool pattern", () => {
+	test("reports the unmatched child tool pattern with agent identity", () => {
 		// Purpose: child startup errors must state the actionable pattern mismatch without an internal subsystem prefix.
 		// Input and expected output: obsolete run_subagent against one subagent tool throws the shared policy issue verbatim.
 		// Edge case: active tools are cleared before the invalid policy escapes.
 		// Dependencies: child tool-pattern environment parsing and public ExtensionAPI tool selection.
+		// Arrange
 		const previous = process.env[SUBAGENT_TOOL_PATTERNS_ENV];
+		const previousAgentId = process.env[SUBAGENT_AGENT_ID_ENV];
+		process.env[SUBAGENT_AGENT_ID_ENV] = "Worker";
 		let activeTools = ["subagent_start"];
 		process.env[SUBAGENT_TOOL_PATTERNS_ENV] = JSON.stringify(["run_subagent"]);
 		try {
+			// Act
 			let message = "";
 			try {
 				applyChildToolPolicy({
@@ -249,8 +267,10 @@ describe("effective callable-agent policy", () => {
 			} catch (error) {
 				message = error instanceof Error ? error.message : String(error);
 			}
+			// Assert
 			expect({ message, activeTools }).toEqual({
-				message: "tool pattern run_subagent did not match any available tool",
+				message:
+					"agent Worker: tool pattern run_subagent did not match any available tool",
 				activeTools: [],
 			});
 		} finally {
@@ -258,6 +278,11 @@ describe("effective callable-agent policy", () => {
 				delete process.env[SUBAGENT_TOOL_PATTERNS_ENV];
 			} else {
 				process.env[SUBAGENT_TOOL_PATTERNS_ENV] = previous;
+			}
+			if (previousAgentId === undefined) {
+				delete process.env[SUBAGENT_AGENT_ID_ENV];
+			} else {
+				process.env[SUBAGENT_AGENT_ID_ENV] = previousAgentId;
 			}
 		}
 	});
@@ -271,12 +296,13 @@ describe("effective callable-agent policy", () => {
 		const previousAgentId = process.env[SUBAGENT_AGENT_ID_ENV];
 		process.env[SUBAGENT_DEPTH_ENV] = "1";
 		delete process.env[SUBAGENT_AGENT_ID_ENV];
-		let activeTools = [
+		const registeredTools = [
 			"subagent_start",
 			"subagent_steer",
 			"subagent_wait",
 			"subagent_query",
 		];
+		let activeTools = [...registeredTools];
 		let beforeAgentStart:
 			| ((event: unknown, ctx: unknown) => Promise<unknown>)
 			| undefined;
@@ -287,13 +313,28 @@ describe("effective callable-agent policy", () => {
 					beforeAgentStart = handler;
 				}
 			},
+			getAllTools: () => registeredTools.map((name) => ({ name })),
 			getActiveTools: () => [...activeTools],
 			setActiveTools: (toolNames: string[]) => {
 				activeTools = [...toolNames];
 			},
 		} as unknown as ExtensionAPI;
 		try {
+			// Act
 			publishPromptContribution(pi, 1, "Shared extension guidance");
+			const composition = getAgentRuntimeComposition(pi);
+			let batchCalls = 0;
+			composition.setRestrictiveToolFilter("fixture", (names) => {
+				batchCalls++;
+				return names;
+			});
+			const initialBatchCalls = batchCalls;
+			const allowed = registeredTools.map((name) =>
+				composition.isToolAllowed(name),
+			);
+			// Assert
+			expect(allowed).toEqual([false, false, false, false]);
+			expect(batchCalls).toBe(initialBatchCalls);
 			if (beforeAgentStart === undefined) {
 				throw new Error("runtime composition handler was not registered");
 			}
@@ -337,7 +378,8 @@ describe("effective callable-agent policy", () => {
 		const previousAgentId = process.env[SUBAGENT_AGENT_ID_ENV];
 		delete process.env[SUBAGENT_DEPTH_ENV];
 		delete process.env[SUBAGENT_AGENT_ID_ENV];
-		let activeTools = ["subagent_start", "subagent_wait"];
+		const registeredTools = ["subagent_start", "subagent_wait"];
+		let activeTools = [...registeredTools];
 		let beforeAgentStart:
 			| ((event: unknown, ctx: unknown) => Promise<unknown>)
 			| undefined;
@@ -348,6 +390,7 @@ describe("effective callable-agent policy", () => {
 					beforeAgentStart = handler;
 				}
 			},
+			getAllTools: () => registeredTools.map((name) => ({ name })),
 			getActiveTools: () => [...activeTools],
 			setActiveTools: (toolNames: string[]) => {
 				activeTools = [...toolNames];
@@ -382,16 +425,43 @@ describe("effective callable-agent policy", () => {
 	});
 
 	test.each([
-		{ launched: false, expectedDepth: 1 },
-		{ launched: true, expectedDepth: 2 },
-	])("gives a child of a process with launched $launched the depth $expectedDepth", async ({
+		{
+			launched: false,
+			depth: 1,
+			tools: ["read"],
+			nativeMcpDisabled: true,
+			toolCliArgs: ["--no-mcp", "--exclude-tools", "codemode,tool_search"],
+		},
+		{
+			launched: true,
+			depth: 2,
+			tools: ["read", "mcp__docs__*"],
+			nativeMcpDisabled: false,
+			toolCliArgs: [
+				"--tools",
+				"read,mcp__docs__*",
+				"--exclude-tools",
+				"list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,codemode,tool_search",
+			],
+		},
+	])("carries worker policy from a parent with standalone launch=$launched", async ({
 		launched,
-		expectedDepth,
+		depth,
+		tools,
+		nativeMcpDisabled,
+		toolCliArgs,
 	}) => {
-		// Purpose: children of a launched subagent start one level below the launched agent.
-		// Input and expected output: a child of a root process gets depth 1 and a child of a launched subagent gets depth 2.
-		// Edge case: PI_SUBAGENT_DEPTH is absent in both processes.
-		// Dependencies: production runtime composition and launch configuration resolution.
+		// Root and standalone parents preserve their depth and the child's catalog isolation.
+		// Arrange
+		const filePath = "/tmp/Allowed.md";
+		const definition: AgentDefinition = {
+			id: "Allowed",
+			type: "subagent",
+			description: "Fixture",
+			prompt: "",
+			filePath,
+			tools,
+		};
 		const previousDepth = process.env[SUBAGENT_DEPTH_ENV];
 		delete process.env[SUBAGENT_DEPTH_ENV];
 		const pi = {
@@ -413,10 +483,11 @@ describe("effective callable-agent policy", () => {
 			},
 		};
 		try {
+			// Act
 			const configuration = await resolveLaunchConfiguration({
 				pi,
 				ctx: ctx as never,
-				agents: AGENTS,
+				agents: [definition],
 				supervisor: undefined,
 				request: {
 					owner: ROOT_OWNER,
@@ -430,7 +501,14 @@ describe("effective callable-agent policy", () => {
 				},
 			});
 
-			expect(configuration.depth).toBe(expectedDepth);
+			// Assert
+			expect(configuration).toMatchObject({
+				depth,
+				agentFilePath: filePath,
+				toolPatterns: tools,
+				nativeMcpDisabled,
+				toolCliArgs,
+			});
 		} finally {
 			if (previousDepth === undefined) {
 				delete process.env[SUBAGENT_DEPTH_ENV];
@@ -457,6 +535,7 @@ describe("effective callable-agent policy", () => {
 					beforeAgentStart = handler;
 				}
 			},
+			getAllTools: () => [{ name: "read" }],
 			getActiveTools: () => ["read"],
 			setActiveTools: () => undefined,
 		} as unknown as ExtensionAPI;
@@ -578,13 +657,14 @@ describe("effective callable-agent policy", () => {
 		delete process.env[SUBAGENT_DEPTH_ENV];
 		delete process.env[SUBAGENT_AGENT_ID_ENV];
 		let hideWaitTool = true;
-		let activeTools = [
+		const registeredTools = [
 			"read",
 			"subagent_start",
 			"subagent_steer",
 			"subagent_wait",
 			"subagent_query",
 		];
+		let activeTools = [...registeredTools];
 		let beforeAgentStart:
 			| ((event: unknown, ctx: unknown) => Promise<unknown>)
 			| undefined;
@@ -595,6 +675,7 @@ describe("effective callable-agent policy", () => {
 					beforeAgentStart = handler;
 				}
 			},
+			getAllTools: () => registeredTools.map((name) => ({ name })),
 			getActiveTools: () => [...activeTools],
 			setActiveTools: (toolNames: string[]) => {
 				activeTools = [...toolNames];
@@ -636,7 +717,9 @@ describe("effective callable-agent policy", () => {
 				"subagent_query",
 			]);
 
+			expect(composition.isToolAllowed("subagent_wait")).toBe(false);
 			hideWaitTool = false;
+			expect(composition.isToolAllowed("subagent_wait")).toBe(true);
 			if (beforeAgentStart === undefined) {
 				throw new Error("runtime composition handler was not registered");
 			}

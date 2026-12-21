@@ -10,6 +10,7 @@ import { Type } from "typebox";
 import {
 	getAgentRuntimeComposition,
 	SELECTED_AGENT_CONTRIBUTION_CHANGE_EVENT,
+	type StartupDecision,
 } from "../../shared/agent-runtime-composition";
 import { getSuiteExtensionDir } from "../../shared/agent-suite-storage";
 import {
@@ -710,16 +711,19 @@ function registerWorkflowLifecycle(options: WorkflowLifecycleOptions): void {
 		}
 		refreshTools("policy-reset");
 	});
-	pi.on("session_start", async (_event, ctx) => {
-		runtime.reminderScheduler.reset();
-		await synchronize(ctx);
-		reportWorkflowCatalogWarnings(ctx, warnings);
-		reportedReplayWarningKey = reportReplayWarningsOnce(
-			ctx,
-			runtime.replayWarnings,
-			reportedReplayWarningKey,
-		);
-	});
+	registerWorkflowStartup(
+		pi,
+		() => runtime.reminderScheduler.reset(),
+		async (ctx) => {
+			await synchronize(ctx);
+			reportWorkflowCatalogWarnings(ctx, warnings);
+			reportedReplayWarningKey = reportReplayWarningsOnce(
+				ctx,
+				runtime.replayWarnings,
+				reportedReplayWarningKey,
+			);
+		},
+	);
 	pi.on("session_tree", async (_event, ctx) => {
 		runtime.reminderScheduler.reset();
 		await synchronize(ctx);
@@ -733,6 +737,54 @@ function registerWorkflowLifecycle(options: WorkflowLifecycleOptions): void {
 		unsubscribeFromAgentChanges();
 		statusHolder.indicator?.dispose();
 		statusHolder.indicator = undefined;
+	});
+}
+
+/** Defers only startup synchronization and discards decisions from a superseded lifecycle. */
+function registerWorkflowStartup(
+	pi: ExtensionAPI,
+	resetReminders: () => void,
+	synchronize: (ctx: ExtensionContext) => Promise<void>,
+): void {
+	const composition = getAgentRuntimeComposition(pi);
+	let lifecycleEpoch = 0;
+	let deferredStartup:
+		| {
+				/** Lifecycle that staged this initial synchronization. */
+				readonly epoch: number;
+				/** The startup producer's published terminal outcome. */
+				readonly decision: Promise<StartupDecision>;
+		  }
+		| undefined;
+	pi.on("session_start", async (_event, ctx) => {
+		const epoch = ++lifecycleEpoch;
+		deferredStartup = undefined;
+		resetReminders();
+		const decision = composition.getPendingStartupDecision();
+		if (decision !== undefined) {
+			// Waiting here would block Pi from reaching the discovery hook that settles the decision.
+			deferredStartup = { epoch, decision };
+			return;
+		}
+		await synchronize(ctx);
+	});
+	pi.on("resources_discover", async (_event, ctx) => {
+		const startup = deferredStartup;
+		if (startup === undefined || startup.epoch !== lifecycleEpoch) {
+			return;
+		}
+		deferredStartup = undefined;
+		const { status } = await startup.decision;
+		if (
+			startup.epoch === lifecycleEpoch &&
+			(status === "ready" || status === "fallback")
+		) {
+			await synchronize(ctx);
+		}
+	});
+	pi.on("session_shutdown", () => {
+		lifecycleEpoch++;
+		deferredStartup = undefined;
 	});
 }
 
