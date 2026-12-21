@@ -5,6 +5,14 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { adaptPromptHandler } from "../../test/support/prompt-handlers";
 import { getAgentRuntimeComposition } from "./agent-runtime-composition.ts";
+import { getPromptComposition } from "./prompt-composition";
+import { getToolsetRuntime } from "./toolsets/runtime";
+
+/** Catalog metadata used by the runtime. */
+type CatalogTool = Pick<
+	ReturnType<ExtensionAPI["getAllTools"]>[number],
+	"name" | "exposure" | "namespace"
+>;
 
 interface Handler {
 	readonly name: string;
@@ -13,10 +21,11 @@ interface Handler {
 
 function createPi(
 	active: readonly string[],
-	registered: readonly string[] = active,
+	registered: readonly (string | CatalogTool)[] = active,
 ): ExtensionAPI & { readonly handlers: Handler[] } {
 	let activeTools = [...active];
 	const handlers: Handler[] = [];
+	const definitions = new Map<string, CatalogTool>();
 	return {
 		handlers,
 		events: createEventBus(),
@@ -30,7 +39,15 @@ function createPi(
 			return activeTools;
 		},
 		getAllTools() {
-			return registered.map((name) => ({ name }));
+			return [
+				...registered.map((tool) =>
+					typeof tool === "string" ? { name: tool } : tool,
+				),
+				...definitions.values(),
+			];
+		},
+		registerTool(definition: CatalogTool) {
+			definitions.set(definition.name, definition);
 		},
 		setActiveTools(names: readonly string[]): void {
 			activeTools = [...names];
@@ -46,7 +63,7 @@ describe("agent runtime composition", () => {
 	 * Dependencies: lazy baseline initialization and stable registration ordering.
 	 */
 	test("defers published baseline tools until runtime reconciliation", () => {
-		const pi = createPi(["read"]);
+		const pi = createPi(["read"], ["read", "describe_image"]);
 		const composition = getAgentRuntimeComposition(pi);
 
 		composition.publishBaselineToolNames(["describe_image"]);
@@ -85,6 +102,11 @@ describe("agent runtime composition", () => {
 				candidates.filter((name) => name !== "deferred_tool"),
 			),
 		).not.toThrow();
+		// A second load-time owner can publish while Pi actions are also unavailable.
+		expect(() =>
+			composition.publishRestrictiveToolPatterns("council-policy", ["read"]),
+		).not.toThrow();
+		expect(composition.isToolAllowed("deferred_tool")).toBe(false);
 		runtimeReady = true;
 		composition.reconcileActiveTools();
 		expect(activeTools).toEqual(["read"]);
@@ -95,7 +117,7 @@ describe("agent runtime composition", () => {
 		// Input and expected output: a provider changes old_tool to new_tool while read remains active.
 		// Edge case: a restrictive filter is evaluated only against the replacement catalog.
 		// Dependencies: lazy baseline capture and final composition reconciliation.
-		const pi = createPi(["read", "old_tool"]);
+		const pi = createPi(["read", "old_tool"], ["read", "old_tool", "new_tool"]);
 		const composition = getAgentRuntimeComposition(pi);
 		composition.replaceBaselineToolNames("provider", ["old_tool"]);
 		composition.setRestrictiveToolFilter("provider-policy", (candidates) =>
@@ -188,7 +210,7 @@ describe("agent runtime composition", () => {
 	});
 
 	test("retires the active old owner tool when replacing its catalog", () => {
-		const pi = createPi(["read", "old_tool"]);
+		const pi = createPi(["read", "old_tool"], ["read", "old_tool", "new_tool"]);
 		const composition = getAgentRuntimeComposition(pi);
 		composition.replaceBaselineToolNames("provider", ["old_tool"]);
 		composition.replaceBaselineToolNames("provider", ["new_tool"]);
@@ -197,7 +219,7 @@ describe("agent runtime composition", () => {
 	});
 
 	test("does not re-add an externally deactivated owner tool during replacement", () => {
-		const pi = createPi(["read", "old_tool"]);
+		const pi = createPi(["read", "old_tool"], ["read", "old_tool", "new_tool"]);
 		const composition = getAgentRuntimeComposition(pi);
 		composition.replaceBaselineToolNames("provider", ["old_tool"]);
 		pi.setActiveTools(["read"]);
@@ -221,7 +243,10 @@ describe("agent runtime composition", () => {
 	 * Dependencies: stable baseline publication and named restrictive composition layers.
 	 */
 	test("keeps named restrictive filters enforced across later reconciliation", () => {
-		const pi = createPi(["read", "subagent_start"]);
+		const pi = createPi(
+			["read", "subagent_start"],
+			["read", "subagent_start", "grep"],
+		);
 		const composition = getAgentRuntimeComposition(pi);
 		composition.setRestrictiveToolFilter("subagent-depth", (candidates) => [
 			...candidates.filter((name) => name !== "subagent_start"),
@@ -284,6 +309,235 @@ describe("agent runtime composition", () => {
 			"workflow_create",
 		]);
 	});
+
+	// Lifecycle reconciliation preserves allowed deferred activations, not blocked ones.
+	test("enforces owner intersections and restores only eligible activations", async () => {
+		// Arrange
+		const direct = "mcp__team__docs__search";
+		const late = "mcp__team__private";
+		const restored = "mcp__team__docs__restored";
+		const deferred = "mcp__team__docs__lookup";
+		const blocked = "mcp__team__docs__private";
+		const pi = createPi(
+			["read", "subagent_start", restored],
+			[
+				"read",
+				"subagent_start",
+				"codemode",
+				"tool_search",
+				direct,
+				late,
+				...[restored, deferred, blocked].map((name) => ({
+					name,
+					exposure: "deferred" as const,
+				})),
+			],
+		);
+		const runtime = getAgentRuntimeComposition(pi);
+		const run = async (name: string, event?: unknown) =>
+			pi.handlers.find((entry) => entry.name === name)?.run(event, {});
+		// Act and assert: seed the resumed tool, then admit new actions across turns.
+		await run("agent_start");
+		expect(pi.getActiveTools()).toContain(restored);
+		runtime.setSelectedAgentContribution({
+			prompt: "",
+			tools: ["read"],
+			toolPatterns: [
+				"read",
+				"codemode",
+				"tool_search",
+				"subagent_*",
+				"mcp__team__docs__*",
+			],
+		});
+		runtime.setRestrictiveToolPatterns("child-policy", [
+			"read",
+			"codemode",
+			"tool_search",
+			"subagent_*",
+			direct,
+			restored,
+			deferred,
+		]);
+		runtime.setRestrictiveToolNames("child-policy", [
+			"read",
+			"tool_search",
+			"subagent_start",
+		]);
+		runtime.setRestrictiveToolPredicate(
+			"depth",
+			(name) => name !== "subagent_start",
+		);
+		pi.setActiveTools([
+			...pi.getActiveTools(),
+			direct,
+			late,
+			deferred,
+			blocked,
+		]);
+		await run("tool_execution_end");
+		await run("turn_start");
+		expect(new Set(pi.getActiveTools())).toEqual(
+			new Set(["read", "tool_search", direct, restored, deferred]),
+		);
+		expect(await run("tool_call", { toolName: blocked })).toMatchObject({
+			block: true,
+		});
+		const error = (text: string, toolName = blocked) => ({
+			message: {
+				role: "toolResult",
+				toolName,
+				isError: true,
+				content: [{ type: "text", text }],
+			},
+		});
+		expect(
+			await run("message_end", error(`Tool ${blocked} not found`)),
+		).toMatchObject({
+			message: {
+				content: [
+					{ type: "text", text: expect.stringContaining("not allowed") },
+				],
+			},
+		});
+		expect(
+			await run("message_end", error("Invalid arguments")),
+		).toBeUndefined();
+		expect(
+			await run(
+				"message_end",
+				error("Tool mcp__unknown not found", "mcp__unknown"),
+			),
+		).toBeUndefined();
+		runtime.setRestrictiveToolNames("child-policy", undefined);
+		runtime.setRestrictiveToolPatterns("child-policy", undefined);
+		runtime.setRestrictiveToolPredicate("depth", undefined);
+		runtime.clearSelectedAgentContribution();
+		expect(new Set(pi.getActiveTools())).toEqual(
+			new Set(["read", "subagent_start", direct, late, restored, deferred]),
+		);
+	});
+
+	// A notification without a message cannot be a tool-result denial.
+	test("ignores message-end notifications without a message", async () => {
+		// Arrange
+		const pi = createPi([]);
+		getAgentRuntimeComposition(pi);
+		const handler = pi.handlers.find(({ name }) => name === "message_end");
+		if (!handler) {
+			throw new Error("message_end handler was not registered");
+		}
+		// Act
+		const result = await handler.run({ type: "message_end" }, {});
+		// Assert
+		expect(result).toBeUndefined();
+	});
+
+	// The live prompt view witnesses namespaces using registered metadata, not tool-name prefixes.
+	test("projects only namespaces with usable tools matching the live policy", () => {
+		// Arrange
+		const truncated = `mcp__${"x".repeat(50)}_12345678`;
+		const pi = createPi(
+			["read"],
+			[
+				"read",
+				{
+					name: truncated,
+					exposure: "codemode",
+					namespace: { name: "mcp__long" },
+				},
+				{
+					name: "mcp__team__docs__search",
+					exposure: "codemode",
+					namespace: { name: "mcp__team__docs" },
+				},
+				{
+					name: "mcp__hidden__search",
+					exposure: "hidden",
+					namespace: { name: "mcp__hidden" },
+				},
+				{
+					name: "mcp__team__read",
+					exposure: "codemode",
+					namespace: { name: "mcp__team" },
+				},
+			],
+		);
+		const runtime = getAgentRuntimeComposition(pi);
+		runtime.publishRestrictiveToolPatterns("child-policy", [
+			"mcp__*__search",
+			truncated,
+		]);
+		const messages = [
+			{
+				role: "system" as const,
+				content: "",
+				timestamp: 1,
+				sections: {
+					mcp_servers:
+						"<mcp_servers>\n- mcp__long (codemode)\n- mcp__team__docs (codemode)\n- mcp__team (codemode)\n- mcp__hidden (codemode)\n- mcp__pending (codemode)\n</mcp_servers>",
+				},
+			},
+		];
+		// Act
+		const [projected] = getPromptComposition(pi).present(messages);
+		// Assert
+		const servers =
+			projected?.role === "system"
+				? projected.sections?.["mcp_servers"]
+				: undefined;
+		expect(servers?.match(/^- mcp__\w+/gm)).toEqual([
+			"- mcp__long",
+			"- mcp__team__docs",
+		]);
+	});
+
+	// Read-only queries must not change the eligibility of a real deferred toolset.
+	test("keeps activate_toolset usable after repeated prompt and policy queries", async () => {
+		// Arrange
+		const pi = createPi(["read", "files_read"]);
+		const toolsets = getToolsetRuntime(pi);
+		toolsets.replaceProvider("fixture", [
+			{
+				providerId: "fixture",
+				name: "files",
+				description: "Fixture",
+				toolNames: ["files_read"],
+				activate: async () => ["files_read"],
+			},
+		]);
+		const runtime = getAgentRuntimeComposition(pi);
+		runtime.setRestrictiveToolPatterns("child-policy", [
+			"read",
+			"activate_toolset",
+			"files_read",
+		]);
+		const prompt = getPromptComposition(pi);
+		let batchCalls = 0;
+		runtime.publishRestrictiveToolFilter("observer", (names) => {
+			batchCalls += 1;
+			return names;
+		});
+		const beforeQueries = batchCalls;
+		// Act
+		for (let index = 0; index < 3; index += 1) {
+			expect(runtime.isToolAllowed("activate_toolset")).toBe(true);
+			prompt.present([
+				{
+					role: "system",
+					content: "",
+					timestamp: 1,
+					toolsRemoved: [{ name: "files_read" }],
+				},
+			]);
+		}
+		expect(pi.getActiveTools()).toEqual(["read", "activate_toolset"]);
+		expect(batchCalls).toBe(beforeQueries);
+		await toolsets.activate("files");
+		// Assert
+		expect(pi.getActiveTools()).toEqual(["read", "files_read"]);
+	});
+
 	/**
 	 * Proves the owner of the launch flag shares its value with other extensions through the composition.
 	 * Input and expected output: no resolver reports no launch; a registered resolver reports its current value to another extension runtime.

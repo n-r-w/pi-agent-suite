@@ -74,6 +74,7 @@ function createHarness(): Harness {
 		},
 		registerCommand: (name: string, command: RegisteredCommand) =>
 			commands.set(name, command),
+		getAllTools: () => [],
 		getActiveTools: () => [],
 		setActiveTools: () => {},
 	} as unknown as ExtensionAPI;

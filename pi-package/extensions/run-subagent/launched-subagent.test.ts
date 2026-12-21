@@ -311,6 +311,7 @@ describe("launched subagent", () => {
 			},
 			model: { id: "provider/reasoner", thinking: "high" },
 			tools: ["subagent_start", "read"],
+			toolPatterns: ["subagent_*", "read"],
 		});
 		expect(pi.setModelCalls).toEqual([REASONING_MODEL]);
 		expect(pi.thinkingCalls).toEqual(["high"]);

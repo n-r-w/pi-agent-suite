@@ -1,23 +1,56 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { writeRuntimeDiagnostic } from "./agent-runtime-diagnostics";
 import type { ModelSettings } from "./model-settings";
 import {
 	getPromptComposition,
 	markPromptCompositionStale,
+	type PromptComposition,
 } from "./prompt-composition";
 
+import {
+	filterAvailableToolInfos,
+	isNativeMcpToolName,
+	matchesAnyToolPattern,
+	NATIVE_MCP_GATEWAY_TOOLS,
+} from "./tool-policy";
+
+/** Selected-agent metadata with resolved policy values. */
 export interface SelectedAgentRuntimeInfo {
+	/** Identifier from the selected agent definition. */
 	readonly id: string;
+	/** Tool names resolved for this selection. */
 	readonly tools?: readonly string[];
+	/** Workflows available to this agent. */
 	readonly workflows?: readonly string[];
+	/** Subagents this agent can delegate to. */
 	readonly agents?: readonly string[];
 }
 
+/** An agent selection's prompt and runtime policy contribution. */
 export interface SelectedAgentContribution {
+	/** Additional system guidance for this selection. */
 	readonly prompt: string;
+	/** Tool names resolved against the startup catalog. */
 	readonly tools?: readonly string[];
+	/** Raw patterns that remain authoritative as the catalog changes. */
+	readonly toolPatterns?: readonly string[];
+	/** Metadata shown to other extension surfaces. */
 	readonly agent?: SelectedAgentRuntimeInfo;
+	/** Model settings contributed by this selection. */
 	readonly model?: ModelSettings;
+}
+
+/** Startup outcome used to decide whether workflow synchronization may proceed. */
+export type StartupDecisionStatus =
+	| "ready"
+	| "fatal"
+	| "fallback"
+	| "cancelled";
+
+/** Result of the active startup producer. */
+export interface StartupDecision {
+	/** Whether startup succeeded, aborted, or fell back to the default. */
+	readonly status: StartupDecisionStatus;
 }
 
 /** Defines static or dynamic guidance built after runtime tool filtering. */
@@ -80,6 +113,33 @@ export interface AgentRuntimeComposition {
 	): void;
 	/** Records an extension-loading filter without calling unavailable Pi action methods. */
 	publishRestrictiveToolFilter(name: string, filter: ActiveToolFilter): void;
+	/** Sets or clears a live restrictive pattern owner and reconciles the active tools. */
+	setRestrictiveToolPatterns(
+		name: string,
+		patterns: readonly string[] | undefined,
+	): void;
+	/** Registers a pattern owner during load, without calling Pi action methods. */
+	publishRestrictiveToolPatterns(
+		name: string,
+		patterns: readonly string[] | undefined,
+	): void;
+	/** Sets or clears a pure per-tool restriction. */
+	setRestrictiveToolPredicate(
+		name: string,
+		predicate: ((toolName: string) => boolean) | undefined,
+	): void;
+	/** Starts a new startup decision epoch, invalidating the previous producer. */
+	allocateStartupDecisionEpoch(): number;
+	/** Publishes a decision only for the current startup epoch. */
+	registerStartupDecision(
+		epoch: number,
+		decision: Promise<StartupDecision>,
+	): void;
+	/** Returns the current startup decision for lifecycle consumers. */
+	getPendingStartupDecision(): Promise<StartupDecision> | undefined;
+	/** Tests the intersection of live policies, without running stateful filters. */
+	isToolAllowed(toolName: string): boolean;
+	/** Applies both pure and batch restrictions to Pi's active loadout. */
 	reconcileActiveTools(): void;
 	setConsultAdvisorContribution(
 		contribution: PromptContribution | undefined,
@@ -96,8 +156,11 @@ export const SELECTED_AGENT_CONTRIBUTION_CHANGE_EVENT =
 const COMPOSITION_REQUEST_CHANNEL =
 	"pi-harness:agent-runtime-composition:request";
 
+/** Shared runtime and its lifecycle state across module instances. */
 interface RuntimeCompositionHolder {
-	runtime: AgentRuntimeComposition;
+	/** Sole owner of per-session runtime policy. */
+	runtime: AgentRuntimeCompositionImpl;
+	/** Whether the extension runtime has been retired. */
 	stale: boolean;
 }
 
@@ -168,12 +231,17 @@ export function getAgentRuntimeComposition(
 /** Marks the current runtime composition stale after pi starts replacing the extension runtime. */
 export function markAgentRuntimeCompositionStale(pi: ExtensionAPI): void {
 	markPromptCompositionStale(pi);
-	const holder = holderByPi.get(pi);
-	if (holder === undefined) {
+	const slot: CompositionSlot = { holder: holderByPi.get(pi) };
+	if (slot.holder === undefined) {
+		pi.events?.emit(COMPOSITION_REQUEST_CHANNEL, slot);
+	}
+	const holder = slot.holder;
+	if (holder === undefined || holder.stale) {
 		return;
 	}
 
 	holder.stale = true;
+	holder.runtime.allocateStartupDecisionEpoch();
 	writeRuntimeDiagnostic("runtime-composition.stale-marked");
 }
 
@@ -188,6 +256,7 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 	private consultAdvisorContribution: PromptContribution | undefined;
 	private conveneCouncilContribution: PromptContribution | undefined;
 	private baselineActiveTools: string[] | undefined;
+	/** Pi’s last accepted loadout, used to identify changes made outside composition. */
 	private lastAppliedActiveTools: string[] | undefined;
 	private readonly pendingBaselineToolNames: string[] = [];
 	private readonly retiredOwnerToolNames = new Set<string>();
@@ -195,11 +264,34 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 		string,
 		readonly string[]
 	>();
-	private readonly restrictiveToolNames = new Map<string, readonly string[]>();
+	/** Exact allowlists, independent except where their owner supplied a late-bound native pattern. */
+	private readonly restrictiveToolNames = new Map<
+		string,
+		ReadonlySet<string>
+	>();
+	/** Live pattern allowlists, intersected across owners. */
+	private readonly restrictiveToolPatterns = new Map<
+		string,
+		readonly string[]
+	>();
+	/** Pure per-tool restrictions safe to evaluate outside reconciliation. */
+	private readonly restrictiveToolPredicates = new Map<
+		string,
+		(toolName: string) => boolean
+	>();
+	/** Stateful batch restrictions, evaluated only on the reconciled candidates. */
 	private readonly restrictiveToolFilters = new Map<string, ActiveToolFilter>();
+	/** Deferred tools activated explicitly during this session or restored by Pi. */
+	private readonly sessionDynamicActiveTools = new Set<string>();
+	/** Monotonic token identifying the startup producer that may publish a decision. */
+	private startupDecisionEpoch = 0;
+	/** Current decision promise, retained for later lifecycle consumers in the same epoch. */
+	private startupDecision: Promise<StartupDecision> | undefined;
 
+	/** Binds the shared outgoing projection and runtime enforcement hooks. */
 	public constructor(private readonly pi: ExtensionAPI) {
 		const promptComposition = getPromptComposition(pi);
+		this.installPolicyHooks(promptComposition);
 		writeRuntimeDiagnostic("runtime-composition.before-agent-start.registered");
 		this.pi.on("before_agent_start", async (event, ctx) => {
 			const basePrompt = promptComposition.read(event);
@@ -421,9 +513,97 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 		if (toolNames === undefined) {
 			this.restrictiveToolNames.delete(name);
 		} else {
-			this.restrictiveToolNames.set(name, [...toolNames]);
+			this.restrictiveToolNames.set(name, new Set(toolNames));
 		}
 		this.reconcileActiveTools();
+	}
+
+	/** Updates the pattern owner before applying the new active loadout. */
+	public setRestrictiveToolPatterns(
+		name: string,
+		patterns: readonly string[] | undefined,
+	): void {
+		this.publishRestrictiveToolPatterns(name, patterns);
+		this.reconcileActiveTools();
+	}
+
+	/** Shares patterns with policy queries without reading or changing the active loadout. */
+	public publishRestrictiveToolPatterns(
+		name: string,
+		patterns: readonly string[] | undefined,
+	): void {
+		if (patterns === undefined) {
+			this.restrictiveToolPatterns.delete(name);
+		} else {
+			this.restrictiveToolPatterns.set(name, [...patterns]);
+		}
+	}
+
+	/** Updates one pure policy owner and applies the intersection. */
+	public setRestrictiveToolPredicate(
+		name: string,
+		predicate: ((toolName: string) => boolean) | undefined,
+	): void {
+		if (predicate === undefined) {
+			this.restrictiveToolPredicates.delete(name);
+		} else {
+			this.restrictiveToolPredicates.set(name, predicate);
+		}
+		this.reconcileActiveTools();
+	}
+
+	/** Invalidates older producers and clears their published decision. */
+	public allocateStartupDecisionEpoch(): number {
+		this.startupDecision = undefined;
+		return ++this.startupDecisionEpoch;
+	}
+
+	/** Ignores producers that were superseded while preparing. */
+	public registerStartupDecision(
+		epoch: number,
+		decision: Promise<StartupDecision>,
+	): void {
+		if (epoch === this.startupDecisionEpoch) {
+			this.startupDecision = decision;
+		}
+	}
+
+	/** Returns the promise published by the current producer, if any. */
+	public getPendingStartupDecision(): Promise<StartupDecision> | undefined {
+		return this.startupDecision;
+	}
+
+	/** Tests the same pure owner intersection used when reconciling active tools. */
+	public isToolAllowed(toolName: string): boolean {
+		const selected = this.selectedAgentContribution;
+		if (
+			selected?.toolPatterns !== undefined
+				? !matchesAnyToolPattern(toolName, selected.toolPatterns)
+				: selected?.tools !== undefined && !selected.tools.includes(toolName)
+		) {
+			return false;
+		}
+		for (const patterns of this.restrictiveToolPatterns.values()) {
+			if (!matchesAnyToolPattern(toolName, patterns)) {
+				return false;
+			}
+		}
+		const native = isNativeMcpToolName(toolName);
+		for (const [owner, allowed] of this.restrictiveToolNames) {
+			// The paired live patterns replace only the native part of a startup name snapshot.
+			if (
+				!(native && this.restrictiveToolPatterns.has(owner)) &&
+				!allowed.has(toolName)
+			) {
+				return false;
+			}
+		}
+		for (const predicate of this.restrictiveToolPredicates.values()) {
+			if (!predicate(toolName)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	public setRestrictiveToolFilter(
@@ -449,47 +629,27 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 		}
 	}
 
+	/** Reconciles registered and externally activated tools without making policy-granted gateways permanent. */
 	public reconcileActiveTools(): void {
 		const baseline = this.ensureBaselineActiveTools();
 		const current = this.pi.getActiveTools();
-		const previous = this.lastAppliedActiveTools ?? current;
-		// Only observed changes since our last write are external intent. Policy-hidden
-		// baseline tools are absent from both lists and must remain restorable.
-		const removed = new Set(previous.filter((name) => !current.includes(name)));
-		baseline.splice(
-			0,
-			baseline.length,
-			...baseline.filter((name) => !removed.has(name)),
+		const previous = this.lastAppliedActiveTools;
+		const registered = new Map(
+			filterAvailableToolInfos(this.pi.getAllTools()).map((tool) => [
+				tool.name,
+				tool,
+			]),
 		);
-		const added = current.filter((name) => !previous.includes(name));
-		if (added.length > 0) {
-			const registered = new Set(
-				this.pi.getAllTools().map((tool) => tool.name),
-			);
-			for (const name of added) {
-				if (
-					registered.has(name) &&
-					!this.retiredOwnerToolNames.has(name) &&
-					!baseline.includes(name)
-				) {
-					baseline.push(name);
-				}
-			}
-		}
-		const resolved = [...baseline];
-		if (this.selectedAgentContribution?.tools !== undefined) {
-			intersectToolNames(resolved, this.selectedAgentContribution.tools);
-		}
-		for (const allowedNames of this.restrictiveToolNames.values()) {
-			intersectToolNames(resolved, allowedNames);
-		}
+		this.observeExternalActivations(baseline, registered, current, previous);
+		const candidates = this.buildToolCandidates(baseline, registered);
+		const resolved = [...candidates].filter((name) => this.isToolAllowed(name));
 		for (const filter of this.restrictiveToolFilters.values()) {
 			intersectToolNames(resolved, filter(resolved));
 		}
 		if (!areStringArraysEqual(current, resolved)) {
 			this.pi.setActiveTools(resolved);
 		}
-		this.lastAppliedActiveTools = resolved;
+		this.lastAppliedActiveTools = [...this.pi.getActiveTools()];
 	}
 
 	public setConsultAdvisorContribution(
@@ -502,6 +662,138 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 		contribution: PromptContribution | undefined,
 	): void {
 		this.conveneCouncilContribution = contribution;
+	}
+
+	/** Binds policy projection, lifecycle reconciliation, and execution guards. */
+	private installPolicyHooks(promptComposition: PromptComposition): void {
+		promptComposition.setToolPolicyView({
+			isActive: () =>
+				this.selectedAgentContribution?.toolPatterns !== undefined ||
+				this.selectedAgentContribution?.tools !== undefined ||
+				this.restrictiveToolPatterns.size > 0 ||
+				this.restrictiveToolNames.size > 0 ||
+				this.restrictiveToolPredicates.size > 0,
+			isToolAllowed: (name) => this.isToolAllowed(name),
+			isNamespaceVisible: (namespace) =>
+				filterAvailableToolInfos(this.pi.getAllTools()).some(
+					(tool) =>
+						tool.namespace?.name === namespace && this.isToolAllowed(tool.name),
+				),
+		});
+		this.pi.on("agent_start", () => this.reconcileActiveTools());
+		this.pi.on("turn_start", () => this.reconcileActiveTools());
+		this.pi.on("tool_execution_end", () => this.reconcileActiveTools());
+		this.pi.on("tool_call", ({ toolName }) => {
+			if (!this.isToolAllowed(toolName)) {
+				return { block: true, reason: toolPolicyDenial(toolName) };
+			}
+			return undefined;
+		});
+		this.pi.on("message_end", (event) => {
+			const message = event?.message;
+			if (
+				message?.role !== "toolResult" ||
+				!message.isError ||
+				!isNativeMcpToolName(message.toolName)
+			) {
+				return undefined;
+			}
+			const [content] = message.content;
+			// A top-level lookup for an inactive tool fails before Pi emits tool_call.
+			if (
+				message.content.length === 1 &&
+				content?.type === "text" &&
+				content.text === `Tool ${message.toolName} not found` &&
+				!this.isToolAllowed(message.toolName) &&
+				this.pi.getAllTools().some(({ name }) => name === message.toolName)
+			) {
+				return {
+					message: {
+						...message,
+						content: [
+							{ type: "text", text: toolPolicyDenial(message.toolName) },
+						],
+					},
+				};
+			}
+			return undefined;
+		});
+	}
+
+	/** Adopts external activations while preserving the original baseline under temporary restrictions. */
+	private observeExternalActivations(
+		baseline: string[],
+		registered: ReadonlyMap<string, ToolInfo>,
+		current: readonly string[],
+		previous: readonly string[] | undefined,
+	): void {
+		// Only observed changes since our last write are external intent. Policy-hidden
+		// baseline tools are absent from both lists and must remain restorable.
+		const removed = new Set(
+			previous?.filter((name) => !current.includes(name)),
+		);
+		baseline.splice(
+			0,
+			baseline.length,
+			...baseline.filter(
+				(name) =>
+					!removed.has(name) && registered.get(name)?.exposure !== "deferred",
+			),
+		);
+		for (const name of this.sessionDynamicActiveTools) {
+			if (removed.has(name) || !registered.has(name)) {
+				this.sessionDynamicActiveTools.delete(name);
+			}
+		}
+		const added = current.filter(
+			(name) =>
+				!previous?.includes(name) && !this.retiredOwnerToolNames.has(name),
+		);
+		for (const name of added) {
+			const tool = registered.get(name);
+			if (!tool) {
+				continue;
+			}
+			if (tool.exposure === "deferred") {
+				// Pi may have restored an active deferred declaration before our first observation.
+				if (this.isToolAllowed(name)) {
+					this.sessionDynamicActiveTools.add(name);
+				}
+			} else if (previous !== undefined && !baseline.includes(name)) {
+				baseline.push(name);
+			}
+		}
+	}
+
+	/** Adds reversible dynamic activations and gateways to the usable baseline. */
+	private buildToolCandidates(
+		baseline: readonly string[],
+		registered: ReadonlyMap<string, ToolInfo>,
+	): Set<string> {
+		const candidates = new Set(
+			baseline.filter((name) => {
+				const tool = registered.get(name);
+				return (
+					tool && tool.exposure !== "codemode" && tool.exposure !== "deferred"
+				);
+			}),
+		);
+		for (const name of this.sessionDynamicActiveTools) {
+			candidates.add(name);
+		}
+		const gatewayPatterns = this.selectedAgentContribution?.toolPatterns ?? [];
+		const childPatterns =
+			this.restrictiveToolPatterns.get("child-policy") ?? [];
+		for (const name of NATIVE_MCP_GATEWAY_TOOLS) {
+			if (
+				registered.has(name) &&
+				(matchesAnyToolPattern(name, gatewayPatterns) ||
+					matchesAnyToolPattern(name, childPatterns))
+			) {
+				candidates.add(name);
+			}
+		}
+		return candidates;
 	}
 
 	/** Captures Pi state lazily because action methods are unavailable during extension loading. */
@@ -526,6 +818,11 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 	}
 }
 
+/** Shared denial reported for both blocked execution and inactive tool lookups. */
+function toolPolicyDenial(toolName: string): string {
+	return `tool ${toolName} is not allowed by the active agent tool policy`;
+}
+
 /** Resolves static and dynamic prompt contributions at agent-start time. */
 async function resolvePromptContribution(
 	contribution: PromptContribution | undefined,
@@ -546,7 +843,7 @@ async function resolvePromptContribution(
 	);
 }
 
-/** Compares ordered tool-name lists to avoid redundant active-tool writes. */
+/** Keeps candidate order and limits batch filters to removing existing tools. */
 function intersectToolNames(
 	candidates: string[],
 	requestedNames: readonly string[],
@@ -560,6 +857,7 @@ function intersectToolNames(
 	}
 }
 
+/** Compares ordered tool-name lists to avoid redundant active-tool writes. */
 function areStringArraysEqual(
 	left: readonly string[],
 	right: readonly string[],

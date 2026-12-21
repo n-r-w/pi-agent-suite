@@ -43,6 +43,19 @@ describe("selected-agent contribution", () => {
 		});
 	});
 
+	// An explicitly empty raw allowlist must not become an omitted restriction.
+	test("carries an explicitly empty tool pattern list", () => {
+		// Arrange
+		const agent = createAgent({ tools: [] });
+		// Act
+		const contribution = buildSelectedAgentContribution(agent, {
+			tools: [],
+			workflows: undefined,
+		});
+		// Assert
+		expect(contribution.toolPatterns).toEqual([]);
+	});
+
 	test("carries resolved policies, callable agents, and model", () => {
 		// Purpose: the contribution holds what the definition and its resolved policies give to the runtime.
 		// Input and expected output: resolved tools and workflows replace the configured patterns; agents and model pass through.
@@ -67,6 +80,7 @@ describe("selected-agent contribution", () => {
 			},
 			model: { id: "provider/model", thinking: "high" },
 			tools: ["subagent_start"],
+			toolPatterns: ["subagent_*"],
 		});
 	});
 });

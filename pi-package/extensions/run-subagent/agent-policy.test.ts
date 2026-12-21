@@ -271,12 +271,13 @@ describe("effective callable-agent policy", () => {
 		const previousAgentId = process.env[SUBAGENT_AGENT_ID_ENV];
 		process.env[SUBAGENT_DEPTH_ENV] = "1";
 		delete process.env[SUBAGENT_AGENT_ID_ENV];
-		let activeTools = [
+		const registeredTools = [
 			"subagent_start",
 			"subagent_steer",
 			"subagent_wait",
 			"subagent_query",
 		];
+		let activeTools = [...registeredTools];
 		let beforeAgentStart:
 			| ((event: unknown, ctx: unknown) => Promise<unknown>)
 			| undefined;
@@ -287,6 +288,7 @@ describe("effective callable-agent policy", () => {
 					beforeAgentStart = handler;
 				}
 			},
+			getAllTools: () => registeredTools.map((name) => ({ name })),
 			getActiveTools: () => [...activeTools],
 			setActiveTools: (toolNames: string[]) => {
 				activeTools = [...toolNames];
@@ -337,7 +339,8 @@ describe("effective callable-agent policy", () => {
 		const previousAgentId = process.env[SUBAGENT_AGENT_ID_ENV];
 		delete process.env[SUBAGENT_DEPTH_ENV];
 		delete process.env[SUBAGENT_AGENT_ID_ENV];
-		let activeTools = ["subagent_start", "subagent_wait"];
+		const registeredTools = ["subagent_start", "subagent_wait"];
+		let activeTools = [...registeredTools];
 		let beforeAgentStart:
 			| ((event: unknown, ctx: unknown) => Promise<unknown>)
 			| undefined;
@@ -348,6 +351,7 @@ describe("effective callable-agent policy", () => {
 					beforeAgentStart = handler;
 				}
 			},
+			getAllTools: () => registeredTools.map((name) => ({ name })),
 			getActiveTools: () => [...activeTools],
 			setActiveTools: (toolNames: string[]) => {
 				activeTools = [...toolNames];
@@ -457,6 +461,7 @@ describe("effective callable-agent policy", () => {
 					beforeAgentStart = handler;
 				}
 			},
+			getAllTools: () => [{ name: "read" }],
 			getActiveTools: () => ["read"],
 			setActiveTools: () => undefined,
 		} as unknown as ExtensionAPI;
@@ -578,13 +583,14 @@ describe("effective callable-agent policy", () => {
 		delete process.env[SUBAGENT_DEPTH_ENV];
 		delete process.env[SUBAGENT_AGENT_ID_ENV];
 		let hideWaitTool = true;
-		let activeTools = [
+		const registeredTools = [
 			"read",
 			"subagent_start",
 			"subagent_steer",
 			"subagent_wait",
 			"subagent_query",
 		];
+		let activeTools = [...registeredTools];
 		let beforeAgentStart:
 			| ((event: unknown, ctx: unknown) => Promise<unknown>)
 			| undefined;
@@ -595,6 +601,7 @@ describe("effective callable-agent policy", () => {
 					beforeAgentStart = handler;
 				}
 			},
+			getAllTools: () => registeredTools.map((name) => ({ name })),
 			getActiveTools: () => [...activeTools],
 			setActiveTools: (toolNames: string[]) => {
 				activeTools = [...toolNames];

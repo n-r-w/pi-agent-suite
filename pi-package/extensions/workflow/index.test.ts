@@ -386,6 +386,9 @@ async function createFakePi(): Promise<FakePi> {
 			});
 			fake.activeTools.push(tool.name);
 		},
+		getAllTools() {
+			return [{ name: "read" }, ...fake.tools];
+		},
 		getActiveTools() {
 			return [...fake.activeTools];
 		},

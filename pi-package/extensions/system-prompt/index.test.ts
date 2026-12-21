@@ -55,6 +55,11 @@ function createExtensionApiFake(
 			handlers.push({ eventName, handler });
 		},
 		registerTool(): void {},
+		getAllTools() {
+			return [...initialActiveTools, "activate_toolset"].map((name) => ({
+				name,
+			}));
+		},
 		getActiveTools(): readonly string[] {
 			return activeTools;
 		},

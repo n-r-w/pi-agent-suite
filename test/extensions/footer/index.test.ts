@@ -212,6 +212,7 @@ function createExtensionApiFake(
 		getThinkingLevel(): string {
 			return options.thinkingLevel ?? "high";
 		},
+		getAllTools: () => [],
 		getActiveTools(): string[] {
 			return [...currentActiveTools];
 		},

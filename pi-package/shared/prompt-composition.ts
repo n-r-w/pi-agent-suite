@@ -8,12 +8,22 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import {
+	type DiscoverySectionPolicy,
+	filterCodemodeSection,
+	filterEmbeddedDiscoveryBlocks,
+	filterMcpServersSection,
+} from "./discovery-section-filter";
 
 /** Native storage section for the completed package-rendered prompt. */
 const PACKAGE_SECTION = "agent_suite";
 /** Native storage for a template's decision to omit Pi's model section. */
 const OMIT_MODEL_SECTION = "agent_suite_omit_model";
-const DISCOVERY_SECTIONS = ["codemode", "mcp_servers"] as const;
+/** Adapters for Pi-native discovery sections retained beside Suite text. */
+const DISCOVERY_SECTIONS = {
+	codemode: filterCodemodeSection,
+	mcp_servers: filterMcpServersSection,
+};
 /** Cross-extension lookup channel for independently loaded module instances. */
 const REQUEST_CHANNEL = "pi-harness:prompt-composition:request";
 /** Shared boundary and its extension-runtime lifecycle state. */
@@ -24,8 +34,22 @@ interface CompositionHolder {
 /** Per-extension cache of the shared presentation boundary. */
 const compositions = new WeakMap<ExtensionAPI, CompositionHolder>();
 
+/** Live runtime policy used to project discovery and tool declarations. */
+export interface PromptToolPolicyView extends DiscoverySectionPolicy {
+	/** Whether any read-only restriction is active. */
+	readonly isActive: () => boolean;
+}
+
 /** Composes rendered package instructions while retaining native history positions. */
 export class PromptComposition {
+	/** Per-session restrictions supplied by the runtime owner. */
+	private toolPolicy: PromptToolPolicyView | undefined;
+
+	/** Updates the live view without taking a snapshot of the current selection. */
+	public setToolPolicyView(view: PromptToolPolicyView | undefined): void {
+		this.toolPolicy = view;
+	}
+
 	/** Installs one outgoing presentation hook for this runtime. */
 	public constructor(pi: ExtensionAPI) {
 		pi.on("context_with_system", (event) => ({
@@ -42,15 +66,24 @@ export class PromptComposition {
 			return stored.slice(1);
 		}
 		const model = options.model;
-		if (model === undefined) {
-			return event.systemPrompt;
-		}
-		// Pi renders the getter from these options; its native model can change before the request.
+		const discovery = Object.keys(DISCOVERY_SECTIONS).flatMap((name) => {
+			const value = options.sections[name];
+			return value === undefined ? [] : [{ name, value }];
+		});
+		// Keep independently projected sections out of opaque Suite text regardless of extension order.
 		delete options.model;
+		for (const { name } of discovery) {
+			delete options.sections[name];
+		}
 		try {
 			return event.systemPrompt;
 		} finally {
-			options.model = model;
+			if (model !== undefined) {
+				options.model = model;
+			}
+			for (const { name, value } of discovery) {
+				options.sections[name] = value;
+			}
 		}
 	}
 
@@ -75,23 +108,36 @@ export class PromptComposition {
 		const messages = ctx.sessionManager.buildSessionProjection().messages;
 		const current = getCurrentSystemMessage(messages);
 		const stored = current?.sections?.[PACKAGE_SECTION];
-		if (typeof stored !== "string") {
+		const policy = this.toolPolicy?.isActive() ? this.toolPolicy : undefined;
+		if (!policy && typeof stored !== "string") {
 			return ctx.getSystemPrompt();
 		}
 		const presented = getCurrentSystemMessage(this.present(messages));
-		return presented
-			? getSystemMessageText(presented)
-			: unwrapPromptSection(stored);
+		if (presented) {
+			return getSystemMessageText(presented);
+		}
+		if (typeof stored === "string") {
+			return unwrapPromptSection(stored);
+		}
+		return policy
+			? filterEmbeddedDiscoveryBlocks(ctx.getSystemPrompt(), policy)
+			: ctx.getSystemPrompt();
 	}
 
 	/** Projects recorded prompt changes at their original positions and retains tool deltas. */
 	public present(messages: AgentMessage[]): AgentMessage[] {
+		const policy = this.toolPolicy?.isActive() ? this.toolPolicy : undefined;
 		const nativeSections: Record<string, string> = {};
-		let previous: Record<string, string> = {};
+		let previousPresentedSections: Record<string, string> = {};
 		return messages.map((message) => {
 			if (message.role !== "system") {
 				return message;
 			}
+			// Compare previous states before advancing raw replay; a native delta alone needs no rewriting.
+			const previouslyProjected =
+				Object.keys(
+					diffPresentedSections(previousPresentedSections, nativeSections),
+				).length > 0;
 			for (const [name, value] of Object.entries(message.sections ?? {})) {
 				if (value === null) {
 					delete nativeSections[name];
@@ -100,18 +146,28 @@ export class PromptComposition {
 				}
 			}
 			const stored = nativeSections[PACKAGE_SECTION];
-			const effective = presentedSections(nativeSections, stored);
-			if (stored === undefined && !(PACKAGE_SECTION in previous)) {
-				previous = effective;
+			if (
+				!policy &&
+				stored === undefined &&
+				!(PACKAGE_SECTION in previousPresentedSections) &&
+				!previouslyProjected
+			) {
+				previousPresentedSections = { ...nativeSections };
 				return message;
 			}
-			const sections = diffPresentedSections(previous, effective);
-			previous = effective;
-			return {
+
+			const effective = presentedSections(nativeSections, stored, policy);
+			const sections = diffPresentedSections(
+				previousPresentedSections,
+				effective,
+			);
+			previousPresentedSections = effective;
+			const projected = {
 				...message,
 				content: stored === undefined ? message.content : "",
 				sections,
 			};
+			return policy ? filterToolDeclarations(projected, policy) : projected;
 		});
 	}
 }
@@ -120,17 +176,25 @@ export class PromptComposition {
 function presentedSections(
 	nativeSections: Record<string, string>,
 	stored: string | undefined,
+	policy: PromptToolPolicyView | undefined,
 ): Record<string, string> {
-	if (stored === undefined) {
-		return { ...nativeSections };
+	const effective = stored === undefined ? { ...nativeSections } : {};
+	if (stored !== undefined) {
+		const prompt = unwrapPromptSection(stored);
+		effective[PACKAGE_SECTION] = policy
+			? filterEmbeddedDiscoveryBlocks(prompt, policy)
+			: prompt;
 	}
-	const effective: Record<string, string> = {
-		[PACKAGE_SECTION]: unwrapPromptSection(stored),
-	};
-	for (const name of DISCOVERY_SECTIONS) {
+	for (const [name, filter] of Object.entries(DISCOVERY_SECTIONS)) {
 		const value = nativeSections[name];
-		if (value !== undefined) {
-			effective[name] = value;
+		if (value === undefined) {
+			continue;
+		}
+		const projected = policy ? filter(value, policy) : value;
+		if (projected === undefined) {
+			delete effective[name];
+		} else {
+			effective[name] = projected;
 		}
 	}
 	const model = nativeSections["model"];
@@ -138,6 +202,26 @@ function presentedSections(
 		effective["model"] = model;
 	}
 	return effective;
+}
+
+/** Projects name-only declaration deltas without replaying or mutating the tool history. */
+function filterToolDeclarations(
+	message: Extract<AgentMessage, { role: "system" }>,
+	policy: PromptToolPolicyView,
+): Extract<AgentMessage, { role: "system" }> {
+	if (!message.toolsAdded && !message.toolsRemoved) {
+		return message;
+	}
+	const { toolsAdded, toolsRemoved, ...rest } = message;
+	const added =
+		toolsAdded?.filter(({ name }) => policy.isToolAllowed(name)) ?? [];
+	const removed =
+		toolsRemoved?.filter(({ name }) => policy.isToolAllowed(name)) ?? [];
+	return {
+		...rest,
+		...(added.length > 0 ? { toolsAdded: added } : {}),
+		...(removed.length > 0 ? { toolsRemoved: removed } : {}),
+	};
 }
 
 /** Removes pi's section wrapper and the package's empty-rendering storage newline. */
