@@ -196,6 +196,7 @@ async function run(): Promise<void> {
 		settingsManager: settings,
 		noExtensions: true,
 		noContextFiles: true,
+		noSkills: true,
 		extensionFactories: [
 			skillRestoration,
 			(pi) => {
