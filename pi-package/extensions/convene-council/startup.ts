@@ -13,6 +13,7 @@ import type {
 	ChildStartupPlan,
 	ConveneCouncilConfig,
 	ParticipantRuntime,
+	ParticipantToolPlan,
 } from "./types";
 
 const EXTENSION_ARGS = new Set(["--extension", "-e"]);
@@ -113,16 +114,6 @@ export function buildChildParticipantStartupFromToolArgs(options: {
 	};
 }
 
-/** One parent-validated tool ceiling for participant metadata, CLI isolation, and runtime policy. */
-export interface ParticipantToolPlan {
-	/** Exact usable tool names, including the mandatory read tool. */
-	readonly allowedTools: readonly string[];
-	/** Pi CLI flags implementing native catalog isolation. */
-	readonly args: readonly string[];
-	/** Whether the launch disables Pi's built-in MCP extension. */
-	readonly nativeMcpDisabled: boolean;
-}
-
 /** Resolves configured council tools against the usable Pi catalog. */
 export function resolveCouncilToolArgs(
 	config: ConveneCouncilConfig,
@@ -152,9 +143,7 @@ export function resolveCouncilToolArgsForNames(
 		...resolved.tools.filter((tool) => tool !== REQUIRED_READ_TOOL_NAME),
 	];
 	const cli = buildCouncilNativeMcpCliArgs(allowedTools);
-	return cli.ok
-		? { allowedTools, args: cli.args, nativeMcpDisabled: cli.nativeMcpDisabled }
-		: { issue: cli.issue };
+	return cli.ok ? { allowedTools, args: cli.args } : { issue: cli.issue };
 }
 
 /** Collects parent extension flags that can be passed directly to child pi. */

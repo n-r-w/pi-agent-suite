@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import {
 	canPatternMatchNativeMcp,
 	canPatternMatchNativeMcpResource,
-	canPatternMatchNativeMcpServer,
 	canPatternMatchPendingNamespace,
 	classifyToolPolicy,
 	filterAvailableToolInfos,
@@ -91,9 +90,9 @@ test("classifies native MCP names and possible glob matches", () => {
 	expect(isNativeMcpToolName("read_mcp_resource")).toBe(true);
 	expect(isNativeMcpToolName("mcp__docs__search")).toBe(true);
 	expect(canPatternMatchNativeMcpResource("*_mcp_resource*")).toBe(true);
-	expect(canPatternMatchNativeMcpServer("mc*__search")).toBe(true);
-	expect(canPatternMatchNativeMcpServer("mc__docs")).toBe(false);
-	expect(canPatternMatchNativeMcpServer("mcp__docs__search")).toBe(true);
+	expect(canPatternMatchNativeMcp("mc*__search")).toBe(true);
+	expect(canPatternMatchNativeMcp("mc__docs")).toBe(false);
+	expect(canPatternMatchNativeMcp("mcp__docs__search")).toBe(true);
 	expect(canPatternMatchNativeMcp("**")).toBe(false);
 	expect(canPatternMatchNativeMcp("list_files")).toBe(false);
 });

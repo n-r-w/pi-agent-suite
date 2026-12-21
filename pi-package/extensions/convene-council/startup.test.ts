@@ -105,7 +105,6 @@ describe("convene-council child startup", () => {
 		// Assert.
 		expect(plan).toEqual({
 			allowedTools: allowed,
-			nativeMcpDisabled,
 			args: [
 				...(nativeMcpDisabled ? ["--no-mcp"] : []),
 				"--tools",

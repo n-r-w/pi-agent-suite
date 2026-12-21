@@ -40,10 +40,7 @@ import {
 } from "./provider";
 import { resolveCouncilRuntime } from "./runtime";
 import { createParticipantSessions } from "./session";
-import {
-	type ParticipantToolPlan,
-	resolveCouncilToolArgsForNames,
-} from "./startup";
+import { resolveCouncilToolArgsForNames } from "./startup";
 import { formatToolOutput } from "./tool-output";
 import type {
 	AcceptedParticipantResponse,
@@ -56,6 +53,7 @@ import type {
 	ParticipantRunner,
 	ParticipantRunnerFactory,
 	ParticipantState,
+	ParticipantToolPlan,
 } from "./types";
 
 /** Executes the bounded two-participant council loop. */

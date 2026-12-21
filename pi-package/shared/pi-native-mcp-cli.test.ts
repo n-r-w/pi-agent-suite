@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import {
 	buildCouncilNativeMcpCliArgs,
 	buildWorkerNativeMcpCliArgs,
-	checkCliEncodablePatterns,
 } from "./pi-native-mcp-cli";
 
 // Omitted policies stay open; an explicit local-only policy disables native MCP.
@@ -116,7 +115,6 @@ test.each([
 	const encodedCouncil = buildCouncilNativeMcpCliArgs(patterns);
 
 	// Assert
-	expect(checkCliEncodablePatterns(patterns)).toBe(issue);
 	expect(encodedWorker).toEqual({ ok: false, issue });
 	expect(encodedCouncil).toEqual({ ok: false, issue });
 });
@@ -127,7 +125,7 @@ test("rejects star-only patterns in every child mode", () => {
 	const issue = "full wildcard * is not allowed";
 
 	// Act / Assert
-	expect(checkCliEncodablePatterns(["**"])).toBe(issue);
 	expect(buildWorkerNativeMcpCliArgs(["*"])).toEqual({ ok: false, issue });
+	expect(buildWorkerNativeMcpCliArgs(["**"])).toEqual({ ok: false, issue });
 	expect(buildCouncilNativeMcpCliArgs(["**"])).toEqual({ ok: false, issue });
 });

@@ -241,9 +241,11 @@ describe("convene-council background integration", () => {
 		});
 	});
 
-	test("waits best-effort in resources_discover only when child allowlist includes native MCP tools", async () => {
-		// Parent-validated native MCP council children wait before Turn 1 so allowed servers appear in discovery,
-		// while non-MCP children register no resources_discover readiness hook.
+	// Only native MCP participants wait before Turn 1, and shutdown cancels that wait.
+	test.each([
+		"connection",
+		"shutdown",
+	])("completes the child MCP discovery wait after %s", async (event) => {
 		await withIsolatedAgentDir(async () => {
 			// Arrange.
 			const localHost = createTestPiHost();
@@ -290,21 +292,29 @@ describe("convene-council background integration", () => {
 				.then(() => {
 					settled = true;
 				});
-			await flushMicrotasks();
-			expect(settled).toBe(false);
-			allTools = [
-				...allTools,
-				{
-					name: "mcp__docs__search",
-					exposure: "codemode",
-					namespace: { name: "mcp__docs" },
-				} as ReturnType<ExtensionAPI["getAllTools"]>[number],
-			];
-			connected.resolve();
-			await discoverPromise;
+			try {
+				await flushMicrotasks();
+				expect(settled).toBe(false);
+				if (event === "shutdown") {
+					await mcpHost.emitSessionShutdown();
+				} else {
+					allTools = [
+						...allTools,
+						{
+							name: "mcp__docs__search",
+							exposure: "codemode",
+							namespace: { name: "mcp__docs" },
+						} as ReturnType<ExtensionAPI["getAllTools"]>[number],
+					];
+					connected.resolve();
+				}
 
-			// Assert.
-			expect(settled).toBe(true);
+				// Assert: either event releases discovery without a failure or a timeout.
+				await Promise.race([discoverPromise, flushMicrotasks()]);
+				expect(settled).toBe(true);
+			} finally {
+				connected.resolve();
+			}
 		});
 	});
 

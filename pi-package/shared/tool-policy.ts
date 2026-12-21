@@ -145,7 +145,7 @@ export function isNativeMcpServerToolName(name: string): boolean {
 }
 
 /** Identifies the built-in MCP tools that operate on global resources. */
-export function isNativeMcpResourceToolName(name: string): boolean {
+function isNativeMcpResourceToolName(name: string): boolean {
 	return NATIVE_MCP_RESOURCE_TOOLS.some((tool) => tool === name);
 }
 
@@ -163,7 +163,7 @@ export function canPatternMatchNativeMcpResource(pattern: string): boolean {
 }
 
 /** Checks whether a pattern's literal prefix permits a native server tool. */
-export function canPatternMatchNativeMcpServer(pattern: string): boolean {
+function canPatternMatchNativeMcpServer(pattern: string): boolean {
 	if (isFullWildcard(pattern)) {
 		return false;
 	}

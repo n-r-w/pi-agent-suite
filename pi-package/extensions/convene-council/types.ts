@@ -14,7 +14,6 @@ import type { ProjectContextFile } from "../../shared/project-context-prompt";
 import type { ReasoningLevel } from "../../shared/reasoning-levels";
 import type { PARTICIPANT_IDS, PARTICIPANT_STATUSES } from "./constants";
 import type { CouncilProgressReporter } from "./progress";
-import type { ParticipantToolPlan } from "./startup";
 
 export type { ProjectContextFile };
 export type Thinking = ReasoningLevel;
@@ -35,6 +34,14 @@ export interface ChildStartupPlan {
 	readonly extensionArgs: readonly string[];
 	/** Explicit Pi environment settings forwarded to the child. */
 	readonly env: Record<string, string>;
+}
+
+/** One parent-validated tool ceiling for participant metadata, CLI isolation, and runtime policy. */
+export interface ParticipantToolPlan {
+	/** Exact usable tool names, including the mandatory read tool. */
+	readonly allowedTools: readonly string[];
+	/** Pi CLI flags implementing native catalog isolation. */
+	readonly args: readonly string[];
 }
 
 export interface ParticipantRunner {

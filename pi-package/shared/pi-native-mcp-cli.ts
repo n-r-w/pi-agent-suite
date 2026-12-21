@@ -19,7 +19,7 @@ type ChildNativeMcpCliResult =
 	| { readonly ok: false; readonly issue: string };
 
 /** Finds the first token that cannot survive Pi's CLI parsing losslessly. */
-export function checkCliEncodablePatterns(
+function checkCliEncodablePatterns(
 	patterns: readonly string[],
 ): string | undefined {
 	for (const pattern of patterns) {
