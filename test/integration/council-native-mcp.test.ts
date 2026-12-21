@@ -9,6 +9,10 @@ import {
 	resolveCouncilToolArgsForNames,
 } from "../../pi-package/extensions/convene-council/startup";
 import { createModel } from "../extensions/convene-council/support/models";
+import {
+	createPolicyFixture,
+	policyCall,
+} from "../fixtures/native-mcp-policy-harness";
 import { createTempDir } from "../support/temp-dir";
 
 /** Exercises server tools and resource helpers from one codemode script. */
@@ -145,3 +149,102 @@ test.each([
 		fixture.remove();
 	}
 }, 40_000);
+
+/** SCN.08 and SCN.04: real parent council dispatch observes live MCP readiness. */
+test.each([
+	"docs",
+	"down",
+	"hung",
+] as const)("council dispatch while %s is connecting", async (server) => {
+	// Arrange
+	const fixture = createPolicyFixture({
+		servers: {
+			[server]: { delay: 1400, mode: server === "docs" ? "healthy" : server },
+			secret: {},
+		},
+		plans: {
+			probe: [
+				policyCall("convene_council", { question: "Evaluate the fixture" }),
+			],
+			council:
+				server === "docs"
+					? [
+							policyCall("codemode", {
+								code: `console.log(await tools.mcp__docs__search({}));`,
+							}),
+						]
+					: [],
+		},
+	});
+	try {
+		fixture.config("convene-council", {
+			enabled: true,
+			participantIterationLimit: 1,
+			responseDefectRetries: 0,
+			tools: server === "hung" ? ["grep"] : ["codemode", `mcp__${server}__*`],
+		});
+		const rpc = fixture.rpc(["--no-session"]);
+		// Act
+		await rpc.prompt("probe", server === "down" ? 13_000 : 7000);
+		// Assert
+		const initial = fixture.requests().find(({ actor }) => actor === "root");
+		expect(initial?.pending).toContain(`mcp__${server}`);
+		const participants = fixture
+			.requests()
+			.filter(({ actor }) => actor === "council");
+		const final = fixture
+			.requests()
+			.filter(({ actor }) => actor === "root")
+			.at(-1);
+		const result = final?.results.find(
+			({ name }) => name === "convene_council",
+		);
+		if (server === "down") {
+			expect(participants).toHaveLength(0);
+			expect(result?.error).toBe(true);
+			expect(result?.text).toContain("convene_council:");
+			expect(result?.text).toContain("mcp__down__*");
+			return;
+		}
+		expect(result?.error, result?.text).toBe(false);
+		expect(participants.length).toBeGreaterThan(0);
+		if (server === "docs") {
+			expect(fixture.invocations()).toEqual([
+				"docs:call:search",
+				"docs:call:search",
+			]);
+		} else {
+			expect(fixture.invocations()).toEqual([]);
+			expect(
+				fixture.serverEvents().filter((event) => event === "hung:initialize"),
+			).toHaveLength(1);
+		}
+		for (const request of participants) {
+			const discovery = [
+				...(request.sections["codemode"] ?? []),
+				...(request.sections["mcp_servers"] ?? []),
+			];
+			expect(request.catalog).not.toContain("mcp__secret__dump");
+			expect(request.catalog).not.toContain("list_mcp_resources");
+			expect(discovery).not.toContain("mcp__secret");
+			if (server === "docs") {
+				expect(
+					discovery,
+					JSON.stringify({
+						active: request.active,
+						catalog: request.catalog,
+						pending: request.pending,
+						sections: request.sections,
+						results: request.results,
+						serverEvents: fixture.serverEvents(),
+					}),
+				).toContain("mcp__docs");
+			} else {
+				expect(discovery).toEqual([]);
+				expect(request.sections).not.toHaveProperty("mcp_servers");
+			}
+		}
+	} finally {
+		await fixture.close();
+	}
+}, 18_000);

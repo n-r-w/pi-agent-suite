@@ -32,9 +32,11 @@ function writeDebugExtension(path: string): void {
 			'    execute: async () => ({ content: [{ type: "text", text: "ok" }] }),',
 			"  });",
 			"  let systemPrompt = '';",
-			'  pi.on("before_agent_start", async (event) => {',
-			// Pending servers appear in codemode. The failed fixture belongs in mcp_servers.
+			'  pi.on("resources_discover", async () => {',
+			// Settle the fixture before Pi chooses which discovery section should list it.
 			"    await Promise.allSettled(pi.getPendingNamespaces().map(({ ready }) => ready));",
+			"  });",
+			'  pi.on("before_agent_start", (event) => {',
 			"    systemPrompt = event.systemPrompt;",
 			"  });",
 			'  pi.on("context_with_system", (event) => {',
@@ -55,6 +57,7 @@ test.each([
 	"main",
 	"child",
 ])("Pi preserves discovery section identities in the %s request", (mode) => {
+	// Arrange: load the same Pi discovery sources in an unrestricted main and restricted child.
 	const fixture = createTempDir("pi-discovery-");
 	const repository = resolve(import.meta.dir, "../..");
 	try {
@@ -82,7 +85,10 @@ test.each([
 		const dumpFile = join(fixture.path, "dump.json");
 		writeDebugExtension(debugExtension);
 		const env = {
-			...process.env,
+			PATH: Bun.env["PATH"],
+			HOME: fixture.path,
+			USERPROFILE: fixture.path,
+			PI_SKIP_VERSION_CHECK: "1",
 			PI_CODING_AGENT_DIR: agentDir,
 			PI_AGENT_SUITE_DIR: join(agentDir, "agent-suite"),
 			PI_DISCOVERY_DUMP_FILE: dumpFile,
@@ -93,6 +99,7 @@ test.each([
 					}
 				: {}),
 		};
+		// Act: capture the outgoing request before model access.
 		const result = spawnSync(
 			join(repository, "node_modules/.bin/pi"),
 			[
@@ -115,15 +122,18 @@ test.each([
 			],
 			{ cwd: projectDir, encoding: "utf8", env, timeout: 30_000 },
 		);
+		// Assert: keep Pi discovery in main, but omit native MCP discovery in the child.
 		expect(result.error).toBeUndefined();
 		expect(result.status).toBe(23);
 		const dump = JSON.parse(readFileSync(dumpFile, "utf8")) as DiscoveryDump;
 		expect(dump.activeTools).toContain("codemode");
 		expect(dump.presentedSections).toContain("codemode");
-		expect(dump.presentedSections).toContain("mcp_servers");
 		expect(dump.presentedSections).toContain("agent_suite");
 		if (mode === "child") {
+			expect(dump.presentedSections).not.toContain("mcp_servers");
 			expect(dump.activeTools).toEqual(["codemode"]);
+		} else {
+			expect(dump.presentedSections).toContain("mcp_servers");
 		}
 	} finally {
 		fixture.remove();
