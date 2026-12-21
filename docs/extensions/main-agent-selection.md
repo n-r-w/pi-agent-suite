@@ -105,6 +105,21 @@ The next input received while Pi is idle applies and persists the pending select
 
 Selecting an agent does not append workflow availability to session history. See [workflow publication](workflow.md) for append-only publication at run start.
 
+### Native Pi MCP tool policy and readiness
+
+When a main agent definition declares an explicit `tools` allowlist on Pi 1.10.0, `main-agent-selection` enforces it across native Pi MCP server tools (`mcp__*`) and MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`):
+
+- **Bounded readiness waiting**: During startup (`--agent`, persisted restoration, `new`/`fork`/`resume`) and interactive `/agent <id>` switches, if `tools` references `mcp__*` or an MCP resource tool, selection waits up to 10 seconds for matching native MCP tools to become available. Startup waits run after `session_start` (during `resources_discover`, once `builtin:mcp` has started). Non-MCP or omitted `tools` incur zero MCP wait.
+- **Pending state, rapid switches, and workflow precedence**: While a startup wait is active, a fail-closed restriction stays in place and the startup decision blocks `workflow` startup model/tool synchronization until selection resolves (skipping workflow sync on fatal outcomes, or proceeding on ready/fallback). Rapid interactive `/agent` switches cancel superseded preparation and serialize commits so an earlier switch cannot overwrite or persist over a newer one.
+- **Strict fail-hard validation**: Full wildcard `*`, unmatched patterns, disabled/unconfigured/failed/hidden servers, and readiness timeouts reject the selection cleanly without applying partial model/thinking changes or persisting a failed interactive selection. Diagnostics use the format `[main-agent-selection] agent <id> (<filePath>): <issue>`.
+- **Allowlist enforcement and discovery hygiene**:
+  - `direct` native MCP tools are controlled through active-tool filtering.
+  - `codemode` and `deferred` native MCP tools are deterministically blocked before execution with an explicit policy-denial message (`tool <name> is not allowed by the active agent tool policy`) when disallowed by the active allowlist.
+  - Outgoing system prompts filter `<mcp_servers>` and `<codemode>` so disallowed native MCP servers and tools are omitted in both custom and default prompts, and outgoing `toolsAdded`/`toolsRemoved` declarations exclude disallowed tools.
+  - Running `/agent none` or switching to an agent without `tools` immediately lifts the previous restriction, restoring baseline active tools and unrestricted discovery sections.
+
+Explicit `tools` allowlists that omit `mcp__*` no longer implicitly allow or advertise native Pi MCP tools through `codemode` or `tool_search`. Omitting `tools` imposes no additional native Pi MCP restriction.
+
 ## CLI flags
 
 | Flag | Type | Description |
