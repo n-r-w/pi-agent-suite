@@ -455,6 +455,8 @@ export default function mainAgentSelection(pi: ExtensionAPI): void {
 	});
 
 	let sessionLifecycleEpoch = 0;
+	// An input arriving before the first session_start belongs to that starting session.
+	let sessionActive = false;
 	registerSelectionEntries(pi, interactive);
 	pi.on("input", async (_event, ctx): Promise<InputEventResult> => {
 		const inputEpoch = sessionLifecycleEpoch;
@@ -481,7 +483,10 @@ export default function mainAgentSelection(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", async (event, ctx) => {
-		sessionLifecycleEpoch++;
+		if (sessionActive) {
+			sessionLifecycleEpoch++;
+		}
+		sessionActive = true;
 		interactive.clearQueued();
 		await startup.start(event, ctx);
 	});
@@ -490,6 +495,7 @@ export default function mainAgentSelection(pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", (event, ctx) => {
 		sessionLifecycleEpoch++;
+		sessionActive = false;
 		operations.cancel();
 		interactive.clearQueued();
 		handleSessionShutdown(pi, event, ctx);

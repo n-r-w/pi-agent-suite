@@ -1176,6 +1176,25 @@ describe("main-agent-selection", () => {
 		});
 	});
 
+	// Input queued behind the initial startup gate belongs to the starting session and must continue once startup completes.
+	test("continues input submitted before the first session_start completes", async () => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const pi = createExtensionApiFake({ activeTools: ["read"] });
+			const ctx = createCommandContext(agentDir);
+			mainAgentSelection(pi);
+			const input = getHandler(pi, "input");
+			const start = getHandler(pi, "session_start");
+
+			// Act
+			const pendingInput = input({}, ctx);
+			await start({ reason: "startup" }, ctx);
+
+			// Assert
+			expect(await pendingInput).toEqual({ action: "continue" });
+		});
+	});
+
 	// An entered model setter finishes before the next commit; its stale continuation is ignored.
 	test("serializes a superseding clear behind an in-flight model setter", async () => {
 		await withIsolatedAgentDir(async (agentDir) => {
