@@ -74,7 +74,12 @@ function createExtensionApiFake(): ExtensionApiFake {
 		registerResourceProvider(): void {},
 		registerCustomProvider(): void {},
 		getAllTools() {
-			return [];
+			return [
+				...tools,
+				...activeTools
+					.filter((name) => !tools.some((tool) => tool.name === name))
+					.map((name) => ({ name })),
+			];
 		},
 		getActiveTools() {
 			return activeTools;
