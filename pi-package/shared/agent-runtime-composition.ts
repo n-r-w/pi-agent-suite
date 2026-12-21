@@ -664,15 +664,22 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 		this.conveneCouncilContribution = contribution;
 	}
 
+	/** Whether an explicit allowlist narrows discovery from Pi's default view. */
+	private hasAllowlistPolicy(): boolean {
+		return (
+			this.selectedAgentContribution?.toolPatterns !== undefined ||
+			this.selectedAgentContribution?.tools !== undefined ||
+			this.restrictiveToolPatterns.size > 0 ||
+			this.restrictiveToolNames.size > 0
+		);
+	}
+
 	/** Binds policy projection, lifecycle reconciliation, and execution guards. */
 	private installPolicyHooks(promptComposition: PromptComposition): void {
 		promptComposition.setToolPolicyView({
 			isActive: () =>
-				this.selectedAgentContribution?.toolPatterns !== undefined ||
-				this.selectedAgentContribution?.tools !== undefined ||
-				this.restrictiveToolPatterns.size > 0 ||
-				this.restrictiveToolNames.size > 0 ||
-				this.restrictiveToolPredicates.size > 0,
+				this.hasAllowlistPolicy() || this.restrictiveToolPredicates.size > 0,
+			filtersDiscoverySections: () => this.hasAllowlistPolicy(),
 			isToolAllowed: (name) => this.isToolAllowed(name),
 			isNamespaceVisible: (namespace) =>
 				filterAvailableToolInfos(this.pi.getAllTools()).some(

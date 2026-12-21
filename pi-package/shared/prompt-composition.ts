@@ -38,6 +38,8 @@ const compositions = new WeakMap<ExtensionAPI, CompositionHolder>();
 export interface PromptToolPolicyView extends DiscoverySectionPolicy {
 	/** Whether any read-only restriction is active. */
 	readonly isActive: () => boolean;
+	/** Whether to filter MCP discovery, defaulting to isActive for existing views. */
+	readonly filtersDiscoverySections?: () => boolean;
 }
 
 /** Composes rendered package instructions while retaining native history positions. */
@@ -108,8 +110,8 @@ export class PromptComposition {
 		const messages = ctx.sessionManager.buildSessionProjection().messages;
 		const current = getCurrentSystemMessage(messages);
 		const stored = current?.sections?.[PACKAGE_SECTION];
-		const policy = this.toolPolicy?.isActive() ? this.toolPolicy : undefined;
-		if (!policy && typeof stored !== "string") {
+		const discoveryPolicy = this.getDiscoveryPolicy();
+		if (!discoveryPolicy && typeof stored !== "string") {
 			return ctx.getSystemPrompt();
 		}
 		const presented = getCurrentSystemMessage(this.present(messages));
@@ -119,14 +121,17 @@ export class PromptComposition {
 		if (typeof stored === "string") {
 			return unwrapPromptSection(stored);
 		}
-		return policy
-			? filterEmbeddedDiscoveryBlocks(ctx.getSystemPrompt(), policy)
+		return discoveryPolicy
+			? filterEmbeddedDiscoveryBlocks(ctx.getSystemPrompt(), discoveryPolicy)
 			: ctx.getSystemPrompt();
 	}
 
 	/** Projects recorded prompt changes at their original positions and retains tool deltas. */
 	public present(messages: AgentMessage[]): AgentMessage[] {
-		const policy = this.toolPolicy?.isActive() ? this.toolPolicy : undefined;
+		const toolPolicy = this.toolPolicy?.isActive()
+			? this.toolPolicy
+			: undefined;
+		const discoveryPolicy = this.getDiscoveryPolicy();
 		const nativeSections: Record<string, string> = {};
 		let previousPresentedSections: Record<string, string> = {};
 		return messages.map((message) => {
@@ -147,16 +152,22 @@ export class PromptComposition {
 			}
 			const stored = nativeSections[PACKAGE_SECTION];
 			if (
-				!policy &&
+				!discoveryPolicy &&
 				stored === undefined &&
 				!(PACKAGE_SECTION in previousPresentedSections) &&
 				!previouslyProjected
 			) {
 				previousPresentedSections = { ...nativeSections };
-				return message;
+				return toolPolicy
+					? filterToolDeclarations(message, toolPolicy)
+					: message;
 			}
 
-			const effective = presentedSections(nativeSections, stored, policy);
+			const effective = presentedSections(
+				nativeSections,
+				stored,
+				discoveryPolicy,
+			);
 			const sections = diffPresentedSections(
 				previousPresentedSections,
 				effective,
@@ -167,8 +178,18 @@ export class PromptComposition {
 				content: stored === undefined ? message.content : "",
 				sections,
 			};
-			return policy ? filterToolDeclarations(projected, policy) : projected;
+			return toolPolicy
+				? filterToolDeclarations(projected, toolPolicy)
+				: projected;
 		});
+	}
+
+	/** Resolves whether the current view narrows discovery independently of declarations. */
+	private getDiscoveryPolicy(): DiscoverySectionPolicy | undefined {
+		const view = this.toolPolicy;
+		return view && (view.filtersDiscoverySections?.() ?? view.isActive())
+			? view
+			: undefined;
 	}
 }
 
@@ -176,7 +197,7 @@ export class PromptComposition {
 function presentedSections(
 	nativeSections: Record<string, string>,
 	stored: string | undefined,
-	policy: PromptToolPolicyView | undefined,
+	policy: DiscoverySectionPolicy | undefined,
 ): Record<string, string> {
 	const effective = stored === undefined ? { ...nativeSections } : {};
 	if (stored !== undefined) {
@@ -217,6 +238,12 @@ function filterToolDeclarations(
 		toolsAdded?.filter(({ name }) => policy.isToolAllowed(name)) ?? [];
 	const removed =
 		toolsRemoved?.filter(({ name }) => policy.isToolAllowed(name)) ?? [];
+	if (
+		added.length === (toolsAdded?.length ?? 0) &&
+		removed.length === (toolsRemoved?.length ?? 0)
+	) {
+		return message;
+	}
 	return {
 		...rest,
 		...(added.length > 0 ? { toolsAdded: added } : {}),

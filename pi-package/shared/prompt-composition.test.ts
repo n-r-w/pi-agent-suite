@@ -293,7 +293,7 @@ test("uses native section identity when prompt text includes a storage-tag examp
 	expect(composition.getEffectivePrompt(ctx)).toBe(prompt);
 });
 
-// Policy changes must project the same immutable Pi-native transcript differently.
+// Allowlist changes affect native discovery independently of predicate-only declaration filtering.
 test("filters and restores native discovery and declaration deltas without a Suite prompt", () => {
 	// Arrange
 	const { pi } = createPi();
@@ -302,7 +302,8 @@ test("filters and restores native discovery and declaration deltas without a Sui
 	const docs = "mcp__docs__search";
 	const privateTool = "mcp__private__search";
 	const view = {
-		isActive: () => restricted,
+		isActive: () => true,
+		filtersDiscoverySections: () => restricted,
 		isToolAllowed: (name: string) => name === docs,
 		isNamespaceVisible: (name: string) => name === "mcp__docs",
 	};
@@ -327,7 +328,17 @@ test("filters and restores native discovery and declaration deltas without a Sui
 		toolsRemoved: [{ name: privateTool }],
 		timestamp: 3,
 	};
-	const messages = [first, removal, deniedRemoval] as AgentMessage[];
+	const allowedRemoval = {
+		...removal,
+		toolsRemoved: [{ name: docs }],
+		timestamp: 4,
+	};
+	const messages = [
+		first,
+		removal,
+		deniedRemoval,
+		allowedRemoval,
+	] as AgentMessage[];
 	const ctx = {
 		getSystemPrompt: () => mcp,
 		sessionManager: { buildSessionProjection: () => ({ messages }) },
@@ -340,14 +351,24 @@ test("filters and restores native discovery and declaration deltas without a Sui
 	const effective = composition.getEffectivePrompt(ctx);
 	restricted = false;
 	const restored = composition.present(messages);
+	const restoredPrompt = composition.getEffectivePrompt(ctx);
 	// Assert
-	expect(original).toEqual(messages);
+	expect(original[0]).toMatchObject({
+		sections: { mcp_servers: mcp, codemode },
+		toolsAdded: [{ name: docs }],
+	});
+	expect(original[1]).toMatchObject({ toolsRemoved: [{ name: docs }] });
+	expect(original[2]).not.toHaveProperty("toolsRemoved");
+	expect(original[3]).toBe(allowedRemoval);
 	expect(projected[0]).toMatchObject({ toolsAdded: [{ name: docs }] });
 	expect(projected[1]).toMatchObject({ toolsRemoved: [{ name: docs }] });
 	expect(projected[2]).not.toHaveProperty("toolsRemoved");
 	expect(effective.match(/mcp__private\w*/g)).toBeNull();
 	expect(effective.match(/<\w+>/g)).toEqual(["<mcp_servers>", "<codemode>"]);
-	expect(restored).toEqual(messages);
+	expect(restored).toEqual(original);
+	expect(restoredPrompt.match(/^- mcp__private\b/gm)).toEqual([
+		"- mcp__private",
+	]);
 	expect(first.toolsAdded.map(({ name }) => name)).toEqual([docs, privateTool]);
 	expect(removal.toolsRemoved.map(({ name }) => name)).toEqual([
 		privateTool,
@@ -370,15 +391,22 @@ test("filters embedded discovery without changing the historical Suite section",
 			timestamp: 1,
 		},
 	];
+	let discoveryRestricted = true;
 	composition.setToolPolicyView({
 		isActive: () => true,
+		filtersDiscoverySections: () => discoveryRestricted,
 		isNamespaceVisible: () => false,
 		isToolAllowed: () => false,
 	});
 	// Act
 	const result = getCurrentSystemMessage(composition.present(messages));
+	discoveryRestricted = false;
+	const restored = getCurrentSystemMessage(composition.present(messages));
 	// Assert
 	expect(result?.sections?.["agent_suite"]?.match(/<\w+>/g)).toBeNull();
+	expect(restored?.sections?.["agent_suite"]?.match(/<\w+>/g)).toEqual([
+		"<mcp_servers>",
+	]);
 	expect(getCurrentSystemMessage(messages)?.sections?.["agent_suite"]).toBe(
 		stored,
 	);

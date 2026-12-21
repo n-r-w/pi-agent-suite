@@ -521,6 +521,55 @@ describe("agent runtime composition", () => {
 		]);
 	});
 
+	// Native discovery is restricted only while a tool allowlist is present.
+	test("restores discovery while the subagent-depth restriction remains registered", () => {
+		// Arrange
+		const pi = createPi(["read", "subagent_start"]);
+		const runtime = getAgentRuntimeComposition(pi);
+		runtime.setRestrictiveToolPredicate(
+			"subagent-depth",
+			(name) => name !== "subagent_start",
+		);
+		const sections = {
+			mcp_servers: "<mcp_servers>\n- mcp__failed (codemode)\n</mcp_servers>",
+			codemode:
+				'<codemode>\nNamespaces of tools scripts can call; a namespace is not a tool, api("<namespace>") shows its tools:\n- mcp__pending (connecting: its tools are not listed yet; a call to one by name waits for it)\n</codemode>',
+		};
+		const messages = [
+			{
+				role: "system" as const,
+				content: "",
+				timestamp: 1,
+				sections,
+				toolsRemoved: [{ name: "read" }, { name: "subagent_start" }],
+			},
+		];
+		const prompt = getPromptComposition(pi);
+
+		// Act
+		const [predicateOnly] = prompt.present(messages);
+		runtime.setSelectedAgentContribution({
+			prompt: "",
+			toolPatterns: ["read"],
+		});
+		const [restricted] = prompt.present(messages);
+		runtime.clearSelectedAgentContribution();
+		const [restored] = prompt.present(messages);
+
+		// Assert
+		expect(predicateOnly).toMatchObject({
+			sections,
+			toolsRemoved: [{ name: "read" }],
+		});
+		expect(restricted).toMatchObject({
+			sections: {},
+			toolsRemoved: [{ name: "read" }],
+		});
+		expect(restricted).not.toHaveProperty("sections.mcp_servers");
+		expect(restricted).not.toHaveProperty("sections.codemode");
+		expect(restored).toEqual(predicateOnly);
+	});
+
 	// Read-only queries must not change the eligibility of a real deferred toolset.
 	test("keeps activate_toolset usable after repeated prompt and policy queries", async () => {
 		// Arrange
