@@ -15,6 +15,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { adaptPromptHandler } from "../../../test/support/prompt-handlers";
 import { createTempDir } from "../../../test/support/temp-dir";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
+import { CHILD_AGENT_PROCESS_ENV } from "../../shared/child-agent-environment";
 import { DEFAULT_NATIVE_MCP_READINESS_TIMEOUT_MS } from "../../shared/native-mcp-readiness";
 import { SUBAGENT_AGENT_ID_ENV } from "../../shared/subagent-environment";
 import { publishWorkflowCatalogPolicy } from "../../shared/workflow-policy";
@@ -334,11 +335,13 @@ async function withIsolatedAgentDir<T>(
 	const previousAgentDir = process.env[AGENT_DIR_ENV];
 	const previousAgentSuiteDir = process.env[AGENT_SUITE_DIR_ENV];
 	const previousSubagentAgentId = process.env[SUBAGENT_AGENT_ID_ENV];
+	const previousChildMarker = process.env[CHILD_AGENT_PROCESS_ENV];
 	const { path: agentDir, remove } = createTempDir("pi-main-agent-selection-");
 
 	process.env[AGENT_DIR_ENV] = agentDir;
 	delete process.env[AGENT_SUITE_DIR_ENV];
 	delete process.env[SUBAGENT_AGENT_ID_ENV];
+	delete process.env[CHILD_AGENT_PROCESS_ENV];
 	try {
 		return await action(agentDir);
 	} finally {
@@ -356,6 +359,11 @@ async function withIsolatedAgentDir<T>(
 			delete process.env[SUBAGENT_AGENT_ID_ENV];
 		} else {
 			process.env[SUBAGENT_AGENT_ID_ENV] = previousSubagentAgentId;
+		}
+		if (previousChildMarker === undefined) {
+			delete process.env[CHILD_AGENT_PROCESS_ENV];
+		} else {
+			process.env[CHILD_AGENT_PROCESS_ENV] = previousChildMarker;
 		}
 		remove();
 	}
@@ -1050,8 +1058,12 @@ describe("main-agent-selection", () => {
 		});
 	});
 
-	// Overlapping idle inputs must both wait for the restrictive choice queued during a run.
-	test("holds overlapping inputs until the queued native policy is applied once", async () => {
+	// Overlapping inputs must wait for whichever valid choice owns queued native readiness.
+	test.each([
+		"",
+		"nonexistent",
+		"replacement",
+	])("holds overlapping inputs until the queued native policy applies once (command=%j)", async (selection) => {
 		await withIsolatedAgentDir(async (agentDir) => {
 			// Arrange
 			const { pi, ctx, composition, settle, observing } =
@@ -1060,7 +1072,15 @@ describe("main-agent-selection", () => {
 			let idle = false;
 			const context = { ...ctx, isIdle: () => idle };
 			const input = getHandler(pi, "input");
-			await getCommand(pi, "agent").handler("native", context);
+			const command = getCommand(pi, "agent");
+			await writeAgent(agentDir, {
+				id: "replacement",
+				description: "Uses only the native search tool",
+				body: "Replacement agent",
+				model: { id: "selection-test/native" },
+				tools: ["mcp__docs__search"],
+			});
+			await command.handler("native", context);
 			expect(await input({}, context)).toEqual({ action: "continue" });
 			expect(composition.isToolAllowed("mcp__other__search")).toBe(true);
 
@@ -1071,6 +1091,7 @@ describe("main-agent-selection", () => {
 				const result = await input({}, context);
 				admissions.push({
 					result,
+					read: composition.isToolAllowed("read"),
 					docs: composition.isToolAllowed("mcp__docs__search"),
 					other: composition.isToolAllowed("mcp__other__search"),
 				});
@@ -1078,22 +1099,80 @@ describe("main-agent-selection", () => {
 			const first = submit();
 			await observing;
 			const second = submit();
-			await new Promise<void>((resolve) => setImmediate(resolve));
-
-			// Assert
+			const replacementStarted = createDeferred<void>();
+			const selecting =
+				selection === ""
+					? Promise.resolve()
+					: command.handler(selection, {
+							...context,
+							isIdle: () => {
+								replacementStarted.resolve();
+								return idle;
+							},
+						});
 			try {
+				await Promise.race([replacementStarted.promise, selecting]);
+				await new Promise<void>((resolve) => setImmediate(resolve));
+
+				// Assert
+				if (selection === "nonexistent") {
+					expect(ctx.notifications.at(-1)).toMatchObject({
+						type: "warning",
+						message: expect.stringContaining("nonexistent"),
+					});
+				}
 				expect(admissions).toEqual([]);
 			} finally {
 				settle(true);
-				await Promise.all([first, second]);
+				await Promise.all([first, second, selecting]);
 			}
 			const restricted = {
 				result: { action: "continue" },
+				read: selection !== "replacement",
 				docs: true,
 				other: false,
 			};
 			expect(admissions).toEqual([restricted, restricted]);
 			expect(pi.setModelCalls.map((model) => model.id)).toEqual(["native"]);
+			expect(await readOnlyStateFile(agentDir)).toEqual({
+				cwd: agentDir,
+				activeAgentId: selection === "replacement" ? "replacement" : "native",
+			});
+		});
+	});
+
+	// Shutdown drops both admissions without applying the outgoing session's selection.
+	test("handles inputs blocked by queued selection when the session shuts down", async () => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const { pi, ctx, observing, settle } =
+				await createNativeSelectionFixture(agentDir);
+			const start = getHandler(pi, "session_start");
+			await start({ reason: "startup" }, ctx);
+			const input = getHandler(pi, "input");
+			await getCommand(pi, "agent").handler("native", {
+				...ctx,
+				isIdle: () => false,
+			});
+			const first = input({}, ctx);
+			await observing;
+			const second = input({}, ctx);
+			await Promise.resolve();
+
+			// Act
+			await getHandler(pi, "session_shutdown")({ reason: "quit" }, ctx);
+			const results = await Promise.all([first, second]);
+			settle(true);
+			await start({ reason: "new" }, ctx);
+
+			// Assert
+			expect(results).toEqual([{ action: "handled" }, { action: "handled" }]);
+			expect(pi.setModelCalls).toEqual([]);
+			expect(pi.thinkingCalls).toEqual([]);
+			await expect(readOnlyStateFile(agentDir)).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+			expect(await input({}, ctx)).toEqual({ action: "continue" });
 		});
 	});
 
@@ -1155,8 +1234,10 @@ describe("main-agent-selection", () => {
 			});
 		});
 	});
+	// The first input joins the restoration gate before the selected model is ready.
 	test("waits for selected-agent restoration before continuing the first input", async () => {
 		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
 			const cwd = "/tmp/project";
 			const model = createModel("selection-test", "selected");
 			await writeSuiteAgent(agentDir, {
@@ -1182,6 +1263,11 @@ describe("main-agent-selection", () => {
 			const ctx = createCommandContext(cwd, undefined, [model]);
 			mainAgentSelection(pi);
 
+			// Act: Pi starts the session before accepting input.
+			const restoration = getHandler(pi, "session_start")(
+				{ type: "session_start", reason: "startup" },
+				ctx,
+			);
 			let inputContinued = false;
 			const input = Promise.resolve(
 				getHandler(pi, "input")({ type: "input" }, ctx),
@@ -1193,16 +1279,11 @@ describe("main-agent-selection", () => {
 			await Promise.resolve();
 			expect(inputContinued).toBe(false);
 
-			const restoration = getHandler(pi, "session_start")(
-				{ type: "session_start", reason: "startup" },
-				ctx,
-			);
-			expect(inputContinued).toBe(false);
-
 			modelApplication.resolve(true);
 			await restoration;
-			expect(await input).toEqual({ action: "continue" });
 
+			// Assert
+			expect(await input).toEqual({ action: "continue" });
 			const beforeAgentStart = await getBeforeAgentStartHandler(pi)(
 				{ type: "before_agent_start", systemPrompt: "Base prompt" },
 				ctx,
@@ -1909,6 +1990,41 @@ describe("main-agent-selection", () => {
 				"main-agent-selection.restore.applied",
 			);
 			expect(ctx.notifications.at(-1)?.message).toContain("Missing");
+		});
+	});
+
+	// A Suite child without a worker ID neither restores a main agent nor captures a replacement handoff.
+	test("skips restoration and replacement handoff in a marked child", async () => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const model = createModel("selection-test", "selected");
+			await writeSuiteAgent(agentDir, {
+				id: "selected",
+				description: "Saved main agent",
+				body: "Saved main agent",
+				model: { id: "selection-test/selected" },
+			});
+			await writeSuiteSelectedAgentState(agentDir, agentDir, {
+				cwd: agentDir,
+				activeAgentId: "selected",
+			});
+			const child = createExtensionApiFake();
+			const main = createExtensionApiFake();
+			const ctx = createCommandContext(agentDir, undefined, [model]);
+
+			// Act
+			process.env[CHILD_AGENT_PROCESS_ENV] = "1";
+			mainAgentSelection(child);
+			await getHandler(child, "session_start")({ reason: "startup" }, ctx);
+			getAgentRuntimeComposition(child).clearSelectedAgentContribution();
+			await getHandler(child, "session_shutdown")({ reason: "resume" }, ctx);
+			delete process.env[CHILD_AGENT_PROCESS_ENV];
+			mainAgentSelection(main);
+			await getHandler(main, "session_start")({ reason: "resume" }, ctx);
+
+			// Assert
+			expect(child.setModelCalls).toEqual([]);
+			expect(main.setModelCalls).toEqual([model]);
 		});
 	});
 

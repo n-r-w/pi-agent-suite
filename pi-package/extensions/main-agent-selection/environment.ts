@@ -1,6 +1,10 @@
+import { isChildAgentProcess } from "../../shared/child-agent-environment";
 import { SUBAGENT_AGENT_ID_ENV } from "../../shared/subagent-environment";
 
-/** Returns true inside child processes whose prompt and tools are owned by Subagents. */
+/** Detects Suite child processes, including workers carrying only the legacy ID. */
 export function isChildSubagentProcess(): boolean {
-	return process.env[SUBAGENT_AGENT_ID_ENV] !== undefined;
+	return (
+		isChildAgentProcess(process.env) ||
+		process.env[SUBAGENT_AGENT_ID_ENV] !== undefined
+	);
 }

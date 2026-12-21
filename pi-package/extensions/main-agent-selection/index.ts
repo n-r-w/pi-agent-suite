@@ -46,6 +46,7 @@ import {
 	classifyToolPolicy,
 	filterAvailableToolInfos,
 	formatAgentToolPolicyIssue,
+	resolveToolPolicy,
 } from "../../shared/tool-policy";
 import { resolveWorkflowPolicy } from "../../shared/workflow-policy";
 import { resolveModelSettingsWithAliasesSync } from "../model-aliases/config";
@@ -453,12 +454,22 @@ export default function mainAgentSelection(pi: ExtensionAPI): void {
 		type: "string",
 	});
 
+	let sessionLifecycleEpoch = 0;
 	registerSelectionEntries(pi, interactive);
-	pi.on("input", (_event, ctx) => admitInput(ctx));
-
-	/** Rechecks both gates after each queued application because the session or choice may change. */
-	async function admitInput(ctx: MainAgentContext): Promise<InputEventResult> {
+	pi.on("input", async (_event, ctx): Promise<InputEventResult> => {
+		const inputEpoch = sessionLifecycleEpoch;
 		if (!(await startup.allowInput())) {
+			return { action: "handled" };
+		}
+		return admitAfterQueuedSelection(ctx, inputEpoch);
+	});
+
+	/** Rechecks queued ownership without ever carrying an input into another session. */
+	async function admitAfterQueuedSelection(
+		ctx: MainAgentContext,
+		inputEpoch: number,
+	): Promise<InputEventResult> {
+		if (sessionLifecycleEpoch !== inputEpoch) {
 			return { action: "handled" };
 		}
 		const application = interactive.applyQueued(ctx);
@@ -466,10 +477,11 @@ export default function mainAgentSelection(pi: ExtensionAPI): void {
 			return { action: "continue" };
 		}
 		await application;
-		return admitInput(ctx);
+		return admitAfterQueuedSelection(ctx, inputEpoch);
 	}
 
 	pi.on("session_start", async (event, ctx) => {
+		sessionLifecycleEpoch++;
 		interactive.clearQueued();
 		await startup.start(event, ctx);
 	});
@@ -477,6 +489,7 @@ export default function mainAgentSelection(pi: ExtensionAPI): void {
 		await startup.discover(ctx);
 	});
 	pi.on("session_shutdown", (event, ctx) => {
+		sessionLifecycleEpoch++;
 		operations.cancel();
 		interactive.clearQueued();
 		handleSessionShutdown(pi, event, ctx);
@@ -529,6 +542,8 @@ class InteractiveSelection {
 	private pending: QueuedSelection | undefined;
 	/** Application shared by inputs admitted while the queued choice is being resolved. */
 	private queuedApplication: Promise<void> | undefined;
+	/** Latest explicit lookup or lifecycle invalidation, separate from commit ownership. */
+	private requestEpoch = 0;
 
 	/** Uses the runtime's shared attempt and commit ordering. */
 	constructor(
@@ -538,6 +553,7 @@ class InteractiveSelection {
 
 	/** Discards choices belonging to a replaced or closed session; the lifecycle aborts the attempt. */
 	clearQueued(): void {
+		this.requestEpoch++;
 		this.pending = undefined;
 		this.queuedApplication = undefined;
 	}
@@ -551,16 +567,22 @@ class InteractiveSelection {
 		if (pending === undefined || !ctx.isIdle()) {
 			return undefined;
 		}
-		const application = this.select(
-			pending.agent,
-			ctx,
-			pending.warnings,
-		).finally(() => {
+		return this.trackQueuedApplication(ctx, pending);
+	}
+
+	/** Publishes admission ownership before applying a choice can abort the previous owner. */
+	private trackQueuedApplication(
+		ctx: MainAgentContext,
+		choice: QueuedSelection,
+	): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const application = promise.finally(() => {
 			if (this.queuedApplication === application) {
 				this.queuedApplication = undefined;
 			}
 		});
 		this.queuedApplication = application;
+		resolve(this.applyChoice(ctx, choice));
 		return application;
 	}
 
@@ -583,28 +605,36 @@ class InteractiveSelection {
 		}
 	}
 
-	/** Resolves the latest choice, waits for its tools, and queues it for serialized commit. */
-	async select(
-		choice: SelectionChoice,
-		ctx: MainAgentContext,
-		warnings: readonly string[] = [],
-	): Promise<void> {
-		const attempt = this.operations.begin();
-		const collectedWarnings = [...warnings];
+	/** Resolves an explicit choice without cancelling an application for an unknown agent. */
+	async select(choice: SelectionChoice, ctx: MainAgentContext): Promise<void> {
+		const requestEpoch = ++this.requestEpoch;
+		const warnings: string[] = [];
 		const agent =
 			typeof choice === "string"
-				? await findSelectableAgent(ctx, choice, collectedWarnings)
+				? await findSelectableAgent(ctx, choice, warnings)
 				: choice;
-		if (!attempt.isCurrent()) {
+		if (requestEpoch !== this.requestEpoch) {
 			return;
 		}
 		if (agent === undefined) {
-			reportRegistryWarnings(this.pi, ctx, collectedWarnings);
+			reportRegistryWarnings(this.pi, ctx, warnings);
 			reportIssue(ctx, `agent ${choice} was not found`);
 			return;
 		}
 
-		const prepared = { agent, warnings: collectedWarnings };
+		const prepared = { agent, warnings };
+		return this.queuedApplication === undefined
+			? this.applyChoice(ctx, prepared)
+			: this.trackQueuedApplication(ctx, prepared);
+	}
+
+	/** Takes selection ownership, waits for tools, and schedules a serialized commit. */
+	private async applyChoice(
+		ctx: MainAgentContext,
+		prepared: QueuedSelection,
+	): Promise<void> {
+		const attempt = this.operations.begin();
+		const { agent } = prepared;
 		if (!ctx.isIdle()) {
 			this.queue(ctx, prepared);
 			return;
@@ -688,11 +718,11 @@ class MainAgentStartup {
 		private readonly operations: SelectionOperations,
 	) {}
 
-	/** Gates input on the current session even if a replacement occurs during the wait. */
+	/** Reports whether the session whose restoration the input joined can admit it. */
 	async allowInput(): Promise<boolean> {
 		const state = this.restoration;
 		await state.current;
-		return state === this.restoration ? !state.failed : this.allowInput();
+		return !state.failed;
 	}
 
 	/** Resolves startup immediately or stages readiness without starting the MCP clock. */
@@ -1424,9 +1454,7 @@ function finishToolClassification(
 		case "matched":
 			return { tools: classification.tools };
 		case "needs_native_mcp":
-			return {
-				issue: `tool pattern ${classification.patterns[0]} did not match any available tool`,
-			};
+			return resolveToolPolicy(classification.patterns, []);
 		case "invalid":
 		case "unmatched":
 			return { issue: classification.issue };
@@ -1457,11 +1485,10 @@ async function resolveAfterNativeMcp(
 	if (!isCurrent() || readiness.status === "aborted") {
 		return undefined;
 	}
-	const final = classifyMainAgentTools(pi, patterns);
-	if (final.kind === "needs_native_mcp" && readiness.status === "timed_out") {
+	if (readiness.status === "timed_out") {
 		return { issue: readiness.issue };
 	}
-	return finishToolClassification(final);
+	return finishToolClassification(classifyMainAgentTools(pi, patterns));
 }
 
 /** Resolves provider/model IDs through the session model registry. */
