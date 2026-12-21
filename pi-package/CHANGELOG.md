@@ -9,6 +9,10 @@
 - Switching away from a restricted main agent or running `/agent none` immediately restores baseline tools and unrestricted discovery sections. Rapid interactive `/agent` switches cancel superseded waits and serialize commits, and startup selection finishes before `workflow` synchronizes its stage model and tools.
 - Tool-policy failures across `subagent_start`, `--subagent`, and `main-agent-selection` now include the failing agent ID and absolute definition file path alongside the offending rule or timeout. `convene-council` retains its council-prefixed diagnostics for UI notifications and thrown tool errors.
 
+### Fixed
+
+- Subagent and council launches on Windows no longer fail with `spawn pi ENOENT` or lose worker IPC across managed installs, custom agent directories, and global package-manager installs. No user action required.
+
 ## [2.24.1] - 2026-12-12
 
 ### Changed
