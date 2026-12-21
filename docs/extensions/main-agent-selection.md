@@ -117,6 +117,7 @@ When a main agent definition declares an explicit `tools` allowlist on Pi 1.10.0
   - `codemode` and `deferred` native MCP tools are deterministically blocked before execution with an explicit policy-denial message (`tool <name> is not allowed by the active agent tool policy`) when disallowed by the active allowlist.
   - Outgoing system prompts filter `<mcp_servers>` and `<codemode>` so disallowed native MCP servers and tools are omitted in both custom and default prompts, and outgoing `toolsAdded`/`toolsRemoved` declarations exclude disallowed tools.
   - Running `/agent none` or switching to an agent without `tools` immediately lifts the previous restriction, restoring baseline active tools and unrestricted discovery sections.
+- **Prompt-caching note (accepted limitation)**: Within a single agent whose servers connected before Turn 1, the projected prompt prefix remains stable across turns. Switching between agents with different tool policies mid-conversation, or having a second permitted native MCP server finish connecting *after* Turn 1 under an already-satisfied wildcard such as `mcp__*`, re-projects earlier outgoing `system` discovery/tool declarations under the current live policy and registered namespace witnesses, which can invalidate provider prefix caching on models that support mid-conversation system messages.
 
 Explicit `tools` allowlists that omit `mcp__*` no longer implicitly allow or advertise native Pi MCP tools through `codemode` or `tool_search`. Omitting `tools` imposes no additional native Pi MCP restriction.
 
