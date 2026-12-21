@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { env } from "node:process";
+import { createTempDir } from "../../../support/temp-dir";
 
 const AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
 const AGENT_SUITE_DIR_ENV = "PI_AGENT_SUITE_DIR";
@@ -12,7 +12,7 @@ export async function withIsolatedAgentDir<T>(
 ): Promise<T> {
 	const previousAgentDir = env[AGENT_DIR_ENV];
 	const previousAgentSuiteDir = env[AGENT_SUITE_DIR_ENV];
-	const agentDir = await mkdtemp(join(tmpdir(), "pi-convene-council-"));
+	const { path: agentDir, remove } = createTempDir("pi-convene-council-");
 	env[AGENT_DIR_ENV] = agentDir;
 	delete env[AGENT_SUITE_DIR_ENV];
 	try {
@@ -20,7 +20,7 @@ export async function withIsolatedAgentDir<T>(
 	} finally {
 		restoreEnv(AGENT_DIR_ENV, previousAgentDir);
 		restoreEnv(AGENT_SUITE_DIR_ENV, previousAgentSuiteDir);
-		await rm(agentDir, { recursive: true, force: true });
+		remove();
 	}
 }
 

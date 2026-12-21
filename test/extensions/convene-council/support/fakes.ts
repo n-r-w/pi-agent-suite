@@ -38,8 +38,12 @@ export interface ContextFakeOptions {
 }
 
 export interface ContextFake {
+	/** Working directory of the fake session. */
 	readonly cwd: string;
+	/** Whether warnings should be delivered to the fake UI. */
 	readonly hasUI?: boolean;
+	/** Reports that no project MCP configuration should be read by default. */
+	isProjectTrusted(): boolean;
 	readonly mode: "tui";
 	readonly model: Model<Api> | undefined;
 	readonly modelRegistry: {
@@ -102,7 +106,13 @@ export function createExtensionApiFake(): ExtensionApiFake {
 			activeTools = [...toolNames];
 		},
 		getCommands(): never[] {
-			return unsupported("getCommands");
+			return [];
+		},
+		getMcpServers(): never[] {
+			return [];
+		},
+		getPendingNamespaces(): never[] {
+			return [];
 		},
 		getThinkingLevel(): string {
 			return "medium";
@@ -138,6 +148,7 @@ export function createContext(
 	return {
 		cwd: "/tmp/project",
 		hasUI: true,
+		isProjectTrusted: () => false,
 		mode: "tui",
 		notifications,
 		model: models[0],

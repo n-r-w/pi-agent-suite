@@ -108,7 +108,7 @@ test.each([
 			sessionFile: join(fixture.path, "session.jsonl"),
 			sessionDir: fixture.path,
 			systemPrompt: "Run the local tool permission check.",
-			toolArgs: toolArgs.args,
+			toolPlan: toolArgs,
 		});
 		const child = spawnSync(
 			join(repository, "node_modules/.bin/pi"),

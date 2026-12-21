@@ -21,11 +21,19 @@ import {
 	runWithBackgroundSupport,
 } from "../../shared/background-tasks/runner.ts";
 import { isInteractiveTuiSession } from "../../shared/background-tasks/session-mode.ts";
-import { isChildAgentProcess } from "../../shared/child-agent-environment.ts";
+import {
+	COUNCIL_TOOL_ALLOWLIST_ENV,
+	isChildAgentProcess,
+} from "../../shared/child-agent-environment.ts";
 import { createChildAuthStartupDiagnosticRecorder } from "../../shared/child-auth-startup-diagnostic";
 import { readChildStartupConfig } from "../../shared/child-startup-config";
 import { readKnowledgeBlock } from "../../shared/knowledge-runtime";
+import { waitForNativeMcpReadiness } from "../../shared/native-mcp-readiness";
 import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
+import {
+	filterAvailableToolInfos,
+	isNativeMcpToolName,
+} from "../../shared/tool-policy";
 import { registerPackageTool } from "../../shared/tool-presentation/registry";
 import { publishUsageEvent } from "../../shared/usage-events";
 import { readConveneCouncilRegistrationState } from "./config";
@@ -43,6 +51,7 @@ import type {
 	ConveneCouncilDependencies,
 	ConveneCouncilParams,
 	CouncilContext,
+	ExecuteConveneCouncilOptions,
 	ParticipantRunnerFactory,
 	ProjectContextFile,
 } from "./types";
@@ -93,12 +102,20 @@ export default function conveneCouncil(
 	const childStartupConfig = readChildStartupConfig();
 	const recordChildStartupAttempt =
 		createChildAuthStartupDiagnosticRecorder(pi);
+	const runtimeEnv = dependencies.env ?? processEnv;
+	const encodedAllowlist = runtimeEnv[COUNCIL_TOOL_ALLOWLIST_ENV];
+	if (encodedAllowlist !== undefined) {
+		// Active-tool actions are unavailable while Pi loads extensions.
+		getAgentRuntimeComposition(pi).publishRestrictiveToolPatterns(
+			"council-policy",
+			decodeCouncilToolAllowlist(encodedAllowlist),
+		);
+	}
 	const registrationState = readConveneCouncilRegistrationState();
 	if (registrationState.kind === "disabled") {
 		return;
 	}
 
-	const runtimeEnv = dependencies.env ?? processEnv;
 	const createParticipantRunner =
 		dependencies.createParticipantRunner ??
 		createRpcParticipantRunnerFactory({
@@ -146,6 +163,20 @@ export default function conveneCouncil(
 	getAgentRuntimeComposition(pi).publishBaselineToolNames([TOOL_NAME]);
 }
 
+/** Decodes the parent's tool ceiling, denying all tools on invalid input. */
+function decodeCouncilToolAllowlist(encoded: string): readonly string[] {
+	try {
+		const parsed: unknown = JSON.parse(encoded);
+		return Array.isArray(parsed) &&
+			parsed.every((entry: unknown) => typeof entry === "string")
+			? parsed
+			: [];
+	} catch {
+		return [];
+	}
+}
+
+/** Registers the council entry point with its submission-time snapshots. */
 function buildCouncilToolDefinition(input: {
 	readonly pi: ExtensionAPI;
 	readonly runtimeEnv: NodeJS.ProcessEnv;
@@ -175,6 +206,7 @@ function buildCouncilToolDefinition(input: {
 			});
 		},
 		execute(...[toolCallId, params, signal, onUpdate, ctx]) {
+			const availableTools = [...input.pi.getAllTools()];
 			return executeCouncilWithBackground({
 				pi: input.pi,
 				runtimeEnv: input.runtimeEnv,
@@ -187,12 +219,50 @@ function buildCouncilToolDefinition(input: {
 				ctx,
 				contextFiles: input.getContextFiles(),
 				thinkingLevel: input.pi.getThinkingLevel(),
-				availableTools: input.pi.getAllTools(),
+				availableTools,
+				refreshNativeMcpTools: bindNativeMcpRefresh(
+					input.pi,
+					ctx,
+					availableTools,
+				),
 			});
 		},
 	};
 }
 
+/** Binds Pi's live MCP sources while keeping readiness checks on the frozen local catalog. */
+function bindNativeMcpRefresh(
+	pi: ExtensionAPI,
+	ctx: ExtensionToolContext,
+	availableTools: ExecuteConveneCouncilOptions["availableTools"],
+): NonNullable<ExecuteConveneCouncilOptions["refreshNativeMcpTools"]> {
+	return async (patterns, signal) => {
+		const local = filterAvailableToolInfos(availableTools).filter(
+			(tool) => !isNativeMcpToolName(tool.name),
+		);
+		const getLiveNativeTools = () =>
+			filterAvailableToolInfos(pi.getAllTools()).filter((tool) =>
+				isNativeMcpToolName(tool.name),
+			);
+		// A local tool changing after submission must not settle readiness prematurely.
+		const readiness = await waitForNativeMcpReadiness(
+			{
+				getAllTools: () => [...local, ...getLiveNativeTools()],
+				getCommands: () => pi.getCommands(),
+				getMcpServers: () => pi.getMcpServers(),
+				getPendingNamespaces: () => pi.getPendingNamespaces(),
+			},
+			ctx,
+			patterns,
+			signal === undefined ? {} : { signal },
+		);
+		return readiness.status === "settled"
+			? { status: "settled", tools: getLiveNativeTools() }
+			: readiness;
+	};
+}
+
+/** Passes the same council inputs to foreground and background tasks. */
 function executeCouncilWithBackground(input: {
 	readonly pi: ExtensionAPI;
 	readonly runtimeEnv: NodeJS.ProcessEnv;
@@ -207,7 +277,11 @@ function executeCouncilWithBackground(input: {
 	readonly ctx: ExtensionToolContext;
 	readonly contextFiles: readonly ProjectContextFile[];
 	readonly thinkingLevel: unknown;
-	readonly availableTools: ReturnType<ExtensionAPI["getAllTools"]>;
+	/** Catalog captured at tool entry. */
+	readonly availableTools: ExecuteConveneCouncilOptions["availableTools"];
+	readonly refreshNativeMcpTools: NonNullable<
+		ExecuteConveneCouncilOptions["refreshNativeMcpTools"]
+	>;
 }): Promise<AgentToolResult<unknown>> {
 	const label = normalizeTerminalDisplayText(input.params.question);
 	return runWithBackgroundSupport({
@@ -234,6 +308,7 @@ function executeCouncilWithBackground(input: {
 				contextFiles: input.contextFiles,
 				...(knowledgeBlock === null ? {} : { knowledgeBlock }),
 				availableTools: input.availableTools,
+				refreshNativeMcpTools: input.refreshNativeMcpTools,
 				recordCost: (message) => {
 					publishUsageEvent(input.pi, "convene-council", message);
 				},

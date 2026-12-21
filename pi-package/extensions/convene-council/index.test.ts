@@ -22,12 +22,16 @@ import {
 	initialOpinion,
 	participantResponse,
 } from "../../../test/extensions/convene-council/support/responses.ts";
+import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
 import {
 	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
 	type BackgroundTaskResultDetails,
 } from "../../shared/background-tasks/contracts.ts";
 import { getOrCreateBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator.ts";
-import { CHILD_AGENT_PROCESS_ENV } from "../../shared/child-agent-environment.ts";
+import {
+	CHILD_AGENT_PROCESS_ENV,
+	COUNCIL_TOOL_ALLOWLIST_ENV,
+} from "../../shared/child-agent-environment.ts";
 import conveneCouncil from "./index.ts";
 import {
 	COUNCIL_PROGRESS_DETAILS_TYPE,
@@ -193,6 +197,122 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 describe("convene-council background integration", () => {
+	test.each([
+		{ encoded: '["read"]', allowsRead: true },
+		{ encoded: "{", allowsRead: false },
+		{ encoded: '"read"', allowsRead: false },
+		{ encoded: '["read", 1]', allowsRead: false },
+	])("publishes the child policy before disabled registration ($encoded)", async ({
+		encoded,
+		allowsRead,
+	}) => {
+		// Disabled councils still enforce the child ceiling during extension loading.
+		await withIsolatedAgentDir(async () => {
+			// Arrange.
+			const { pi, tools } = createTestPiHost();
+			const unavailable = () => {
+				throw new Error("active tools unavailable during load");
+			};
+			pi.getActiveTools = unavailable;
+			pi.setActiveTools = unavailable;
+			// Act.
+			conveneCouncil(pi, { env: { [COUNCIL_TOOL_ALLOWLIST_ENV]: encoded } });
+			// Assert.
+			expect(tools).toHaveLength(0);
+			const policy = getAgentRuntimeComposition(pi);
+			expect(policy.isToolAllowed("read")).toBe(allowsRead);
+			expect(policy.isToolAllowed("write")).toBe(false);
+		});
+	});
+
+	test.each([
+		false,
+		true,
+	])("refreshes native tools and freezes local tools (background=%s)", async (background) => {
+		// Both dispatch paths replace withdrawn MCP tools without changing local tools.
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange.
+			await writeEnabledConfig(agentDir, { tools: ["grep", "mcp__*"] });
+			const host = createTestPiHost();
+			getOrCreateBackgroundTaskCoordinator(host.pi);
+			const ctx = createContext(createCouncilModels());
+			const connected = createDeferred<void>();
+			const observedPending = createDeferred<void>();
+			const callback = createDeferred<void>();
+			host.pi.sendMessage = () => callback.resolve();
+			const snapshot = [
+				{ name: "read" },
+				{ name: "grep" },
+				{ name: "mcp__old__echo" },
+			] as ReturnType<ExtensionAPI["getAllTools"]>;
+			let live = [
+				{ name: "mcp__old__echo", exposure: "hidden" },
+				{ name: "write" },
+			] as ReturnType<ExtensionAPI["getAllTools"]>;
+			let firstRead = true;
+			host.pi.getAllTools = () => {
+				if (firstRead) {
+					firstRead = false;
+					return snapshot;
+				}
+				return live;
+			};
+			host.pi.getCommands = () =>
+				[{ sourceInfo: { path: "builtin:mcp" } }] as ReturnType<
+					ExtensionAPI["getCommands"]
+				>;
+			host.pi.getMcpServers = () => [];
+			host.pi.getPendingNamespaces = () => {
+				observedPending.resolve();
+				return [{ namespace: { name: "mcp__new" }, ready: connected.promise }];
+			};
+			const queue = createCompletionQueue([
+				initialOpinion("A"),
+				initialOpinion("B"),
+				participantResponse("AGREE", "A"),
+				participantResponse("AGREE", "B"),
+				finalAnswer("done"),
+			]);
+			conveneCouncil(host.pi, {
+				createParticipantRunner: queue.createParticipantRunner,
+				resolveStartupPlan: () => ({ extensionArgs: [], env: {} }),
+			});
+			// Act.
+			const execution = getCouncilTool(host.tools).execute(
+				"refresh",
+				{ question: "Test", background },
+				undefined,
+				undefined,
+				ctx as never,
+			);
+			const finished = Promise.resolve(execution).then(() =>
+				background ? callback.promise : undefined,
+			);
+			const waited = await Promise.race([
+				observedPending.promise.then(() => true),
+				finished.then(
+					() => false,
+					() => false,
+				),
+			]);
+			const callsWhileConnecting = queue.calls.length;
+			live = [
+				...live,
+				{ name: "mcp__new__echo", exposure: "direct" },
+			] as typeof live;
+			connected.resolve();
+			await finished;
+			// Assert.
+			expect(waited).toBe(true);
+			expect(callsWhileConnecting).toBe(0);
+			expect(queue.calls[0]?.context.tools?.map(({ name }) => name)).toEqual([
+				"read",
+				"grep",
+				"mcp__new__echo",
+			]);
+		});
+	});
+
 	test("registers optional background and wait_seconds without minimum constraint", async () => {
 		await withIsolatedAgentDir(async (agentDir) => {
 			await writeEnabledConfig(agentDir, {

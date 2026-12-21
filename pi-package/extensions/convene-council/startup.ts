@@ -1,8 +1,19 @@
 import { argv as processArgv, env as processEnv } from "node:process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { withChildAgentProcessMarker } from "../../shared/child-agent-environment";
-import { resolveToolPolicy } from "../../shared/tool-policy";
-import type { ConveneCouncilConfig, ParticipantRuntime } from "./types";
+import {
+	COUNCIL_TOOL_ALLOWLIST_ENV,
+	withChildAgentProcessMarker,
+} from "../../shared/child-agent-environment";
+import { buildCouncilNativeMcpCliArgs } from "../../shared/pi-native-mcp-cli";
+import {
+	filterAvailableToolInfos,
+	resolveToolPolicy,
+} from "../../shared/tool-policy";
+import type {
+	ChildStartupPlan,
+	ConveneCouncilConfig,
+	ParticipantRuntime,
+} from "./types";
 
 const EXTENSION_ARGS = new Set(["--extension", "-e"]);
 const NO_EXTENSIONS_ARGS = new Set(["--no-extensions", "-ne"]);
@@ -16,13 +27,8 @@ const DISABLED_CHILD_RESOURCE_ARGS = [
 	"--no-prompt-templates",
 	"--no-themes",
 ] as const;
+/** Participants use this tool to read their context package. */
 const REQUIRED_READ_TOOL_NAME = "read";
-
-/** Contains child startup inputs that must be resolved before sessions are created. */
-export interface ChildStartupPlan {
-	readonly extensionArgs: readonly string[];
-	readonly env: Record<string, string>;
-}
 
 /** Contains child process arguments for one participant session. */
 export interface ChildParticipantStartup {
@@ -56,9 +62,9 @@ export function buildChildParticipantStartup(options: {
 	readonly sessionDir: string;
 	readonly systemPrompt: string;
 }): ChildParticipantStartup | { readonly issue: string } {
-	const toolArgs = resolveCouncilToolArgs(options.config, options.pi);
-	if ("issue" in toolArgs) {
-		return toolArgs;
+	const toolPlan = resolveCouncilToolArgs(options.config, options.pi);
+	if ("issue" in toolPlan) {
+		return toolPlan;
 	}
 
 	return buildChildParticipantStartupFromToolArgs({
@@ -67,21 +73,26 @@ export function buildChildParticipantStartup(options: {
 		sessionFile: options.sessionFile,
 		sessionDir: options.sessionDir,
 		systemPrompt: options.systemPrompt,
-		toolArgs: toolArgs.args,
+		toolPlan,
 	});
 }
 
-/** Builds participant startup from already resolved tool args. */
+/** Builds participant startup from the parent-validated tool plan. */
 export function buildChildParticipantStartupFromToolArgs(options: {
 	readonly plan: ChildStartupPlan;
 	readonly runtime: ParticipantRuntime;
 	readonly sessionFile: string;
 	readonly sessionDir: string;
 	readonly systemPrompt: string;
-	readonly toolArgs: readonly string[];
+	readonly toolPlan: ParticipantToolPlan;
 }): ChildParticipantStartup {
 	return {
-		env: withChildAgentProcessMarker(options.plan.env),
+		env: withChildAgentProcessMarker({
+			...options.plan.env,
+			[COUNCIL_TOOL_ALLOWLIST_ENV]: JSON.stringify(
+				options.toolPlan.allowedTools,
+			),
+		}),
 		args: [
 			"--mode",
 			"rpc",
@@ -97,27 +108,37 @@ export function buildChildParticipantStartupFromToolArgs(options: {
 			options.systemPrompt,
 			...DISABLED_CHILD_RESOURCE_ARGS,
 			...options.plan.extensionArgs,
-			...options.toolArgs,
+			...options.toolPlan.args,
 		],
 	};
 }
 
-/** Resolves configured council tools to child CLI flags. */
+/** One parent-validated tool ceiling for participant metadata, CLI isolation, and runtime policy. */
+export interface ParticipantToolPlan {
+	/** Exact usable tool names, including the mandatory read tool. */
+	readonly allowedTools: readonly string[];
+	/** Pi CLI flags implementing native catalog isolation. */
+	readonly args: readonly string[];
+	/** Whether the launch disables Pi's built-in MCP extension. */
+	readonly nativeMcpDisabled: boolean;
+}
+
+/** Resolves configured council tools against the usable Pi catalog. */
 export function resolveCouncilToolArgs(
 	config: ConveneCouncilConfig,
 	pi: Pick<ExtensionAPI, "getAllTools">,
-): { readonly args: readonly string[] } | { readonly issue: string } {
+): ParticipantToolPlan | { readonly issue: string } {
 	return resolveCouncilToolArgsForNames(
 		config,
-		pi.getAllTools().map((tool) => tool.name),
+		filterAvailableToolInfos(pi.getAllTools()).map((tool) => tool.name),
 	);
 }
 
-/** Resolves configured council tools against an already captured tool list. */
+/** Resolves a participant tool plan from names in an already filtered catalog. */
 export function resolveCouncilToolArgsForNames(
 	config: ConveneCouncilConfig,
 	availableToolNames: readonly string[],
-): { readonly args: readonly string[] } | { readonly issue: string } {
+): ParticipantToolPlan | { readonly issue: string } {
 	if (!availableToolNames.includes(REQUIRED_READ_TOOL_NAME)) {
 		return { issue: "required tool read is unavailable" };
 	}
@@ -126,28 +147,14 @@ export function resolveCouncilToolArgsForNames(
 	if ("issue" in resolved) {
 		return resolved;
 	}
-	const tools = [
+	const allowedTools = [
 		REQUIRED_READ_TOOL_NAME,
 		...resolved.tools.filter((tool) => tool !== REQUIRED_READ_TOOL_NAME),
 	];
-	// Pi filters native server tools by the allowlist only when it names an MCP server tool.
-	const excluded = tools.some((tool) => tool.startsWith("mcp__"))
-		? []
-		: ["mcp__*"];
-	excluded.push(
-		...[
-			"list_mcp_resources",
-			"list_mcp_resource_templates",
-			"read_mcp_resource",
-		].filter((tool) => !tools.includes(tool)),
-	);
-	return {
-		args: [
-			"--tools",
-			tools.join(","),
-			...(excluded.length === 0 ? [] : ["--exclude-tools", excluded.join(",")]),
-		],
-	};
+	const cli = buildCouncilNativeMcpCliArgs(allowedTools);
+	return cli.ok
+		? { allowedTools, args: cli.args, nativeMcpDisabled: cli.nativeMcpDisabled }
+		: { issue: cli.issue };
 }
 
 /** Collects parent extension flags that can be passed directly to child pi. */
