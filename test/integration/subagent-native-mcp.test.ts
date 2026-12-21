@@ -656,6 +656,10 @@ test("SCN.07 selects, restores, and clears the native MCP policy", async () => {
 	}
 }, 20_000);
 
+/** Saved workflow whose stage model differs from the launch model. */
+const SAVED_WORKFLOW =
+	"description: Delivery\nstages:\n  - id: start\n    description: Start\n    prompt: Work\n    initial: true\n    final: true\n    model:\n      id: native-policy/stage\ntransitions: []\n";
+
 /** SCN.07: startup stage model takes precedence after MCP-backed agent validation. */
 test.each([
 	"--agent",
@@ -670,10 +674,7 @@ test.each([
 	});
 	try {
 		fixture.define("researcher", RESEARCHER, { model: "selected" });
-		fixture.workflow(
-			"delivery",
-			"description: Delivery\nstages:\n  - id: start\n    description: Start\n    prompt: Work\n    initial: true\n    final: true\n    model:\n      id: native-policy/stage\ntransitions: []\n",
-		);
+		fixture.workflow("delivery", SAVED_WORKFLOW);
 		const setup = await fixture.print(
 			["--session", fixture.session],
 			"activate",
@@ -694,6 +695,57 @@ test.each([
 				.find(({ name }) => name === "workflow_activate"),
 		).toMatchObject({ error: false });
 		expect(fixture.requests().at(-1)?.model, restored.stderr).toBe("stage");
+	} finally {
+		await fixture.close();
+	}
+}, 16_000);
+
+/** Immediate standalone failures cannot mutate a saved workflow or reach the provider. */
+test.each([
+	"reed",
+	"*",
+])("rejects tool pattern %s before replaying a saved workflow", async (pattern) => {
+	// Arrange
+	const fixture = createPolicyFixture({
+		plans: { default: [call("workflow_activate", { workflowId: "delivery" })] },
+	});
+	try {
+		fixture.workflow("delivery", SAVED_WORKFLOW);
+		fixture.define("bad", [pattern]);
+		const setup = await fixture.print(
+			["--session", fixture.session],
+			"activate",
+		);
+		expect(setup.status, setup.stderr).toBe(0);
+		expect(fixture.requests().at(-1)?.results).toContainEqual(
+			expect.objectContaining({ name: "workflow_activate", error: false }),
+		);
+		fixture.plans({});
+		SessionManager.open(fixture.session).appendModelChange(
+			"native-policy",
+			"selected",
+		);
+		const sessionEntries = () =>
+			SessionManager.open(fixture.session)
+				.getEntries()
+				.filter(
+					(entry) =>
+						entry.type === "model_change" ||
+						(entry.type === "custom" && entry.customType === "workflow-state"),
+				);
+		const before = sessionEntries();
+		const requestsBefore = fixture.requests().length;
+
+		// Act
+		const rejected = await fixture.print(
+			["--session", fixture.session, "--subagent", "bad"],
+			"rejected task",
+		);
+
+		// Assert
+		expect(rejected.status, rejected.stderr).toBe(1);
+		expect(fixture.requests()).toHaveLength(requestsBefore);
+		expect(sessionEntries()).toEqual(before);
 	} finally {
 		await fixture.close();
 	}

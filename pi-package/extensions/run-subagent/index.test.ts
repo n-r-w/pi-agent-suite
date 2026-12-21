@@ -4404,6 +4404,77 @@ describe("subagents entry with a launched subagent", () => {
 		}
 	});
 
+	// Immediate rejections must gate workflow without changing standalone stderr or worker error delivery.
+	test.each([
+		"standalone",
+		"worker",
+	] as const)("publishes a fatal startup decision for an immediate %s rejection", async (surface) => {
+		// Arrange
+		const file = join(suiteDir, "agent-selection", "agents", "Worker.md");
+		const definition =
+			"---\ndescription: Worker\ntype: subagent\ntools: [%s]\n---\nWorker";
+		writeFileSync(file, definition.replace("%s", "reed"));
+		const worker =
+			surface === "worker" ? connectStartupWorker(file, "reed") : undefined;
+		const pi = worker
+			? createPiFake()
+			: createPiFake({ flags: new Map([["subagent", "Worker"]]) });
+		const ctx = createContext(suiteDir, [], { model: TEST_MODEL });
+		const stderr = spyOn(process.stderr, "write").mockImplementation(
+			() => true,
+		);
+		const issue = "tool pattern reed did not match any available tool";
+		const start = () =>
+			pi.emit("session_start", { type: "session_start" }, ctx);
+		const composition = getAgentRuntimeComposition(pi);
+		const exitTarget: ExitTarget = {
+			exitCode: undefined,
+			once: () => undefined,
+		};
+		try {
+			await subagents(pi, { exitTarget });
+
+			// Act and assert: the same hook reports the rejection and publishes its terminal decision.
+			if (worker) {
+				await expect(start()).rejects.toEqual(
+					new Error(`agent Worker (${file}): ${issue}`),
+				);
+				expect(worker.readyMessages).toEqual([]);
+				expect(stderr).not.toHaveBeenCalled();
+			} else {
+				await start();
+				expect(stderr.mock.calls).toEqual([
+					[`[subagents] --subagent Worker (${file}): ${issue}\n`],
+				]);
+			}
+			expect(await composition.getPendingStartupDecision()).toEqual({
+				status: "fatal",
+			});
+
+			// Act: restart without shutdown, with a policy that needs no discovery.
+			writeFileSync(file, definition.replace("%s", "subagent_start"));
+			if (worker) {
+				process.env[TOOL_PATTERNS_ENV] = JSON.stringify(["subagent_start"]);
+			}
+			await start();
+
+			// Assert: startup succeeds without leaving the previous fatal decision published.
+			expect(composition.getPendingStartupDecision()).toBeUndefined();
+			if (worker) {
+				expect(worker.readyMessages).toHaveLength(1);
+			} else {
+				expect(composition.getSelectedAgentContribution()?.agent?.id).toBe(
+					"Worker",
+				);
+				expect(stderr).toHaveBeenCalledTimes(1);
+			}
+		} finally {
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+			stderr.mockRestore();
+			worker?.restore();
+		}
+	});
+
 	test("leaves the selected-agent slot empty without the flag", async () => {
 		// Purpose: processes without --subagent keep their behavior.
 		// Input and expected output: no flag value leaves the slot empty and reports no launch.

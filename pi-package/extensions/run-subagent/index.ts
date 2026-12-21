@@ -229,10 +229,6 @@ interface PendingSessionStartup {
 		| { readonly kind: "standalone"; readonly policy: PendingLaunchedSubagent };
 	/** Aborts observation and prevents stale completion after a lifecycle change. */
 	readonly controller: AbortController;
-	/** Composition instance owning the decision and pending restriction. */
-	readonly composition: AgentRuntimeComposition;
-	/** Startup policy decision shared with workflow. */
-	readonly decision: Promise<StartupDecision>;
 	/** Publishes the terminal result once. */
 	readonly settle: (status: StartupDecisionStatus) => void;
 	/** Launch gate completion, including runtime initialization after a successful decision. */
@@ -259,6 +255,13 @@ interface RuntimeState extends WaitUiDetachState {
 	readonly pendingInitializations: Set<Promise<void>>;
 	/** Latest startup staged for resources_discover, if this extension owns one. */
 	pendingStartup?: PendingSessionStartup;
+	/** Publication owned by this extension until the next lifecycle boundary. */
+	startupDecision?: {
+		/** Runtime that received the decision, even if another runtime replaces it. */
+		readonly composition: AgentRuntimeComposition;
+		/** Promise identity used to recognize the publication at cleanup. */
+		readonly decision: Promise<StartupDecision>;
+	};
 	lifecycleEpoch: number;
 	sessionActive: boolean;
 	workerBridge: WorkerRuntimeBridge | undefined;
@@ -528,7 +531,7 @@ function registerLifecycleHandlers(
 	);
 	pi.on("session_shutdown", (_event, ctx) => {
 		discardBufferedAsyncCallbacks(pi);
-		cancelPendingStartup(state);
+		cancelSessionStartup(state);
 		return handleSessionShutdown(state, ctx);
 	});
 	pi.on("tool_result", (event) => {
@@ -551,7 +554,7 @@ async function handleSessionStart(
 	event: SessionStartEvent,
 	ctx: ExtensionContext,
 ): Promise<PendingSessionStartup | undefined> {
-	cancelPendingStartup(state);
+	cancelSessionStartup(state);
 	const epoch = ++state.lifecycleEpoch;
 	state.sessionActive = true;
 	state.rootRuntime?.dispose();
@@ -566,17 +569,38 @@ async function handleSessionStart(
 		return undefined;
 	}
 	state.config = config;
+	const composition = getAgentRuntimeComposition(pi);
+	const rejectStartup = () =>
+		publishStartupDecision(
+			composition,
+			state,
+			Promise.resolve({ status: "fatal" }),
+		);
+	const publishLaunchFailure = () => {
+		const { failed } = state.launch;
+		if (failed) {
+			rejectStartup();
+		}
+		return failed;
+	};
 	if (!config.enabled) {
 		if (config.issue !== undefined && ctx.hasUI) {
 			ctx.ui.notify(config.issue, "error");
 		}
 		failLaunchWhenDisabled(pi, ctx, state.launch, config.issue);
+		publishLaunchFailure();
 		return undefined;
 	}
 	state.workerBridge ??= installWorkerRuntimeBridge();
 	publishSessionToolPresentation(pi, state, ctx, config);
 	const session = { pi, state, event, ctx, epoch };
-	const policy = applyChildToolPolicy(pi);
+	let policy: PendingChildToolPolicy | undefined;
+	try {
+		policy = applyChildToolPolicy(pi);
+	} catch (error) {
+		rejectStartup();
+		throw error;
+	}
 	if (policy !== undefined) {
 		return stagePendingStartup(session, {
 			kind: "child",
@@ -585,11 +609,11 @@ async function handleSessionStart(
 	}
 	if (state.workerBridge === undefined) {
 		const launch = await applyLaunchedSubagent(pi, ctx, state.launch);
-		if (state.lifecycleEpoch !== epoch || state.launch.failed) {
+		if (state.lifecycleEpoch !== epoch || publishLaunchFailure()) {
 			return undefined;
 		}
 		if (launch !== undefined) {
-			getAgentRuntimeComposition(pi).setRestrictiveToolPatterns(
+			composition.setRestrictiveToolPatterns(
 				LAUNCHED_SUBAGENT_PENDING_TOOL_OWNER,
 				[],
 			);
@@ -646,7 +670,6 @@ function stagePendingStartup(
 	{ pi, state, event, epoch }: SessionInitialization,
 	target: PendingSessionStartup["target"],
 ): PendingSessionStartup {
-	const composition = getAgentRuntimeComposition(pi);
 	const decision = Promise.withResolvers<StartupDecision>();
 	const completion = Promise.withResolvers<void>();
 	const pending: PendingSessionStartup = {
@@ -654,38 +677,54 @@ function stagePendingStartup(
 		event,
 		target,
 		controller: new AbortController(),
-		composition,
-		decision: decision.promise,
 		settle: (status) => decision.resolve({ status }),
 		completion: completion.promise,
 		release: () => completion.resolve(),
 	};
 	state.pendingStartup = pending;
-	composition.registerStartupDecision(
-		composition.allocateStartupDecisionEpoch(),
-		pending.decision,
+	publishStartupDecision(
+		getAgentRuntimeComposition(pi),
+		state,
+		decision.promise,
 	);
 	return pending;
 }
 
+/** Shares the policy outcome with workflow and retains its identity for cleanup. */
+function publishStartupDecision(
+	composition: AgentRuntimeComposition,
+	state: RuntimeState,
+	decision: Promise<StartupDecision>,
+): void {
+	state.startupDecision = { composition, decision };
+	composition.registerStartupDecision(
+		composition.allocateStartupDecisionEpoch(),
+		decision,
+	);
+}
+
 /** Cancels this extension's older startup without disturbing a different startup producer. */
-function cancelPendingStartup(state: RuntimeState): void {
-	const pending = state.pendingStartup;
-	if (pending === undefined) {
+function cancelSessionStartup(state: RuntimeState): void {
+	const publication = state.startupDecision;
+	if (publication === undefined) {
 		return;
 	}
-	delete state.pendingStartup;
-	pending.controller.abort();
-	pending.settle("cancelled");
-	pending.release();
-	const { composition } = pending;
-	if (pending.target.kind === "standalone") {
-		composition.setRestrictiveToolPatterns(
-			LAUNCHED_SUBAGENT_PENDING_TOOL_OWNER,
-			undefined,
-		);
+	delete state.startupDecision;
+	const { composition, decision } = publication;
+	const pending = state.pendingStartup;
+	if (pending !== undefined) {
+		delete state.pendingStartup;
+		pending.controller.abort();
+		pending.settle("cancelled");
+		pending.release();
+		if (pending.target.kind === "standalone") {
+			composition.setRestrictiveToolPatterns(
+				LAUNCHED_SUBAGENT_PENDING_TOOL_OWNER,
+				undefined,
+			);
+		}
 	}
-	if (composition.getPendingStartupDecision() === pending.decision) {
+	if (composition.getPendingStartupDecision() === decision) {
 		composition.allocateStartupDecisionEpoch();
 	}
 }
