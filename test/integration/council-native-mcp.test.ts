@@ -12,7 +12,7 @@ import { createModel } from "../extensions/convene-council/support/models";
 import {
 	createPolicyFixture,
 	policyCall,
-} from "../fixtures/native-mcp-policy-harness";
+} from "../support/native-mcp-policy-harness";
 import { createTempDir } from "../support/temp-dir";
 
 /** Exercises server tools and resource helpers from one codemode script. */
@@ -150,7 +150,7 @@ test.each([
 	}
 }, 40_000);
 
-/** SCN.08 and SCN.04: real parent council dispatch observes live MCP readiness. */
+/** Real parent council dispatch observes live MCP readiness. */
 test.each([
 	"docs",
 	"down",
@@ -244,6 +244,68 @@ test.each([
 				expect(request.sections).not.toHaveProperty("mcp_servers");
 			}
 		}
+	} finally {
+		await fixture.close();
+	}
+}, 18_000);
+
+// A saved main agent must not override a council participant's launch policy.
+test("direct council dispatch ignores a saved main agent in participants", async () => {
+	// Arrange
+	const fixture = createPolicyFixture({
+		servers: { docs: {}, secret: {} },
+		plans: {
+			probe: [
+				policyCall("convene_council", { question: "Evaluate the fixture" }),
+			],
+			council: [
+				policyCall("codemode", {
+					code: "console.log(await tools.mcp__docs__search({}));",
+				}),
+			],
+		},
+	});
+	try {
+		fixture.define("narrow", ["codemode"], { global: true, model: "selected" });
+		fixture.config("convene-council", {
+			enabled: true,
+			participantIterationLimit: 1,
+			responseDefectRetries: 0,
+			tools: ["codemode", "mcp__docs__*"],
+		});
+		const saving = fixture.rpc(["--no-session"]);
+		await saving.prompt("/agent narrow");
+		await saving.prompt("saved");
+		await saving.close();
+		expect(
+			fixture.requests().find(({ prompt }) => prompt === "saved")?.model,
+		).toBe("selected");
+
+		// Act
+		const caller = fixture.rpc(["--no-session", "--agent", "none"]);
+		await caller.prompt("probe");
+
+		// Assert
+		const requests = fixture.requests();
+		expect(
+			requests.find(
+				({ actor, prompt }) => actor === "root" && prompt === "probe",
+			)?.model,
+		).toBe("fake");
+		const participants = requests.filter(({ actor }) => actor === "council");
+		expect(participants.length).toBeGreaterThan(0);
+		for (const request of participants) {
+			expect(request.model).toBe("fake");
+			expect(request.active).toContain("read");
+			expect(request.catalog).not.toContain("mcp__secret__dump");
+			expect(Object.values(request.sections).flat()).not.toContain(
+				"mcp__secret",
+			);
+		}
+		expect(fixture.invocations()).toEqual([
+			"docs:call:search",
+			"docs:call:search",
+		]);
 	} finally {
 		await fixture.close();
 	}

@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { PolicyRequest } from "../fixtures/native-mcp-policy-provider";
 import {
 	policyCall as call,
 	createPolicyFixture,
 	type PolicyServer,
-} from "../fixtures/native-mcp-policy-harness";
-import { waitForPolicy } from "../fixtures/native-mcp-policy-process";
-import type { PolicyRequest } from "../fixtures/native-mcp-policy-provider";
+} from "../support/native-mcp-policy-harness";
+import { waitForPolicy } from "../support/native-mcp-policy-process";
 
 /** Exercises actual native calls and reports individual script outcomes. */
 const RESEARCH = call("codemode", {
@@ -57,11 +57,11 @@ async function workerRequest(
 	);
 }
 
-/** SCN.01: delegated discovery and execution use only the permitted namespace. */
+/** delegated discovery and execution use only the permitted namespace. */
 test.each([
 	false,
 	true,
-])("SCN.01 delegated codemode policy (reversed=%s)", async (reversed) => {
+])("delegated codemode policy (reversed=%s)", async (reversed) => {
 	// Arrange
 	const fixture = createPolicyFixture({
 		reversed,
@@ -97,8 +97,8 @@ test.each([
 	}
 }, 15_000);
 
-/** SCN.06: standalone print uses runtime blocking rather than child catalog removal. */
-test("SCN.06 standalone print blocks disallowed native MCP execution", async () => {
+/** standalone print uses runtime blocking rather than child catalog removal. */
+test("standalone print blocks disallowed native MCP execution", async () => {
 	// Arrange
 	const fixture = createPolicyFixture({
 		servers: {
@@ -143,8 +143,8 @@ test("SCN.06 standalone print blocks disallowed native MCP execution", async () 
 	}
 }, 10_000);
 
-/** SCN.02: zero-MCP workers cannot use the catalog, including tools: []. */
-test("SCN.02 delegated zero-MCP workers skip native servers", async () => {
+/** zero-MCP workers cannot use the catalog, including tools: []. */
+test("delegated zero-MCP workers skip native servers", async () => {
 	// Arrange
 	const fixture = createPolicyFixture({
 		childExtension: true,
@@ -192,11 +192,11 @@ test("SCN.02 delegated zero-MCP workers skip native servers", async () => {
 	}
 }, 15_000);
 
-/** SCN.03: only granted gateways, exposed tools, and child-only tools are usable. */
+/** only granted gateways, exposed tools, and child-only tools are usable. */
 test.each([
 	false,
 	true,
-])("SCN.03 direct and deferred delegated tools (reversed=%s)", async (reversed) => {
+])("direct and deferred delegated tools (reversed=%s)", async (reversed) => {
 	// Arrange
 	const fixture = createPolicyFixture({
 		reversed,
@@ -273,8 +273,8 @@ test.each([
 	}
 }, 15_000);
 
-/** SCN.04: no policy surface should wait for an unrelated hung indirect server. */
-test("SCN.04 plain worker runs beside hung MCP", async () => {
+/** no policy surface should wait for an unrelated hung indirect server. */
+test("plain worker runs beside hung MCP", async () => {
 	// Arrange
 	const fixture = createPolicyFixture({
 		servers: { hung: { mode: "hung" } },
@@ -370,9 +370,9 @@ function expectPolicyDiagnostic(
 	}
 }
 
-/** SCN.05: rejects unavailable or invalid tools on all real Pi launch surfaces. */
+/** rejects unavailable or invalid tools on all real Pi launch surfaces. */
 for (const { label, pattern, servers, timeout } of invalidPolicies) {
-	test.concurrent(`SCN.05 reports the winning project agent for ${label}`, async () => {
+	test.concurrent(`reports the winning project agent for ${label}`, async () => {
 		// Arrange
 		const fixture = createPolicyFixture({
 			...(servers ? { servers } : {}),
@@ -467,8 +467,8 @@ for (const { label, pattern, servers, timeout } of invalidPolicies) {
 	}, 55_000);
 }
 
-/** SCN.05: mode none governs delegated children, not standalone or main sessions. */
-test("SCN.05 disabled child extension loading fails fast", async () => {
+/** mode none governs delegated children, not standalone or main sessions. */
+test("disabled child extension loading fails fast", async () => {
 	// Arrange
 	const fixture = createPolicyFixture({
 		servers: { docs: { mode: "hung" } },
@@ -500,11 +500,11 @@ test("SCN.05 disabled child extension loading fails fast", async () => {
 	}
 }, 9000);
 
-/** SCN.06: standalone RPC verifies both pre-execution and inactive-tool policy denial. */
+/** standalone RPC verifies both pre-execution and inactive-tool policy denial. */
 test.each([
 	"researcher",
 	"sandboxed",
-])("SCN.06 standalone RPC %s", async (agent) => {
+])("standalone RPC denies tools outside the %s policy", async (agent) => {
 	// Arrange
 	const secret = call("codemode", {
 		code: "await tools.mcp__secret__dump({});",
@@ -570,8 +570,8 @@ test.each([
 	}
 }, 9000);
 
-/** SCN.07: startup, persisted restoration, and live restriction replacement use the same policy. */
-test("SCN.07 selects, restores, and clears the native MCP policy", async () => {
+/** startup, persisted restoration, and live restriction replacement use the same policy. */
+test("selects, restores, and clears the native MCP policy", async () => {
 	// Arrange
 	const docs = call("codemode", { code: "await tools.mcp__docs__search({});" });
 	const secret = call("codemode", {
@@ -660,11 +660,11 @@ test("SCN.07 selects, restores, and clears the native MCP policy", async () => {
 const SAVED_WORKFLOW =
 	"description: Delivery\nstages:\n  - id: start\n    description: Start\n    prompt: Work\n    initial: true\n    final: true\n    model:\n      id: native-policy/stage\ntransitions: []\n";
 
-/** SCN.07: startup stage model takes precedence after MCP-backed agent validation. */
+/** startup stage model takes precedence after MCP-backed agent validation. */
 test.each([
 	"--agent",
 	"--subagent",
-])("SCN.07 restored workflow model takes precedence over %s", async (flag) => {
+])("restored workflow model takes precedence over %s", async (flag) => {
 	// Arrange
 	const fixture = createPolicyFixture({
 		servers: { docs: { delay: 450 } },
@@ -751,8 +751,8 @@ test.each([
 	}
 }, 16_000);
 
-/** SCN.09: omitting tools preserves the native Pi catalog and discovery. */
-test("SCN.09 open agents have no native MCP ceiling", async () => {
+/** omitting tools preserves the native Pi catalog and discovery. */
+test("open agents have no native MCP ceiling", async () => {
 	// Arrange
 	const access = [
 		call("mcp__direct_srv__ping"),
@@ -819,11 +819,11 @@ test("SCN.09 open agents have no native MCP ceiling", async () => {
 	}
 }, 18_000);
 
-/** SCN.10: outgoing section filtering does not depend on Suite's prompt renderer. */
+/** outgoing section filtering does not depend on Suite's prompt renderer. */
 test.each([
 	false,
 	true,
-])("SCN.10 filters native and custom prompts (custom=%s)", async (custom) => {
+])("filters native and custom prompts (custom=%s)", async (custom) => {
 	// Arrange
 	const fixture = createPolicyFixture({
 		reversed: !custom,
@@ -861,8 +861,8 @@ test.each([
 	}
 }, 10_000);
 
-/** SCN.10: projection filters legacy embedded blocks without rewriting the session. */
-test("SCN.10 projects legacy embedded discovery on resume", async () => {
+/** projection filters legacy embedded blocks without rewriting the session. */
+test("projects legacy embedded discovery on resume", async () => {
 	// Arrange
 	const fixture = createPolicyFixture({ servers: { docs: {}, secret: {} } });
 	try {

@@ -1,9 +1,12 @@
 /** Creates isolated native MCP policy fixtures for real Pi. */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { createTempDir } from "../support/temp-dir";
+import type {
+	PolicyCall,
+	PolicyRequest,
+} from "../fixtures/native-mcp-policy-provider";
 import { createPolicyRunner } from "./native-mcp-policy-process";
-import type { PolicyCall, PolicyRequest } from "./native-mcp-policy-provider";
+import { createTempDir } from "./temp-dir";
 
 /** A local native server config with controllable transport behavior. */
 export interface PolicyServer {
@@ -32,9 +35,18 @@ interface DefinitionOptions {
 /** Fixture component paths, independent of user Pi state. */
 const repository = resolve(import.meta.dir, "../..");
 const cli = join(repository, "node_modules/.bin/pi");
-const server = join(import.meta.dir, "native-mcp-policy-stdio.ts");
-const provider = join(import.meta.dir, "native-mcp-policy-provider.ts");
-const childModule = join(import.meta.dir, "native-mcp-policy-child.ts");
+const server = resolve(
+	import.meta.dir,
+	"../fixtures/native-mcp-policy-stdio.ts",
+);
+const provider = resolve(
+	import.meta.dir,
+	"../fixtures/native-mcp-policy-provider.ts",
+);
+const childModule = resolve(
+	import.meta.dir,
+	"../fixtures/native-mcp-policy-child.ts",
+);
 
 /** Creates the project and exposes Pi commands and observable fixture data. */
 export function createPolicyFixture(options: PolicyFixtureOptions = {}) {
