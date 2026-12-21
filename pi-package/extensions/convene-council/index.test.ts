@@ -67,6 +67,9 @@ function createTestPiHost(): {
 		}[],
 	) => void;
 	readonly emitRpcSessionStart: () => Promise<void>;
+	readonly emitResourcesDiscover: (ctx: unknown) => Promise<void>;
+	readonly emitSessionShutdown: () => Promise<void>;
+	readonly hasHandler: (eventName: string) => boolean;
 	readonly setThinkingLevel: (level: string) => void;
 } {
 	const events = createEventBus();
@@ -142,6 +145,19 @@ function createTestPiHost(): {
 					},
 				);
 			}
+		},
+		async emitResourcesDiscover(ctx: unknown) {
+			for (const handler of handlers.get("resources_discover") ?? []) {
+				await handler({ type: "resources_discover", reason: "startup" }, ctx);
+			}
+		},
+		async emitSessionShutdown() {
+			for (const handler of handlers.get("session_shutdown") ?? []) {
+				await handler({ type: "session_shutdown" }, {});
+			}
+		},
+		hasHandler(eventName: string) {
+			return (handlers.get(eventName)?.length ?? 0) > 0;
 		},
 		setThinkingLevel(level: string) {
 			thinkingLevel = level;
@@ -222,6 +238,73 @@ describe("convene-council background integration", () => {
 			const policy = getAgentRuntimeComposition(pi);
 			expect(policy.isToolAllowed("read")).toBe(allowsRead);
 			expect(policy.isToolAllowed("write")).toBe(false);
+		});
+	});
+
+	test("waits best-effort in resources_discover only when child allowlist includes native MCP tools", async () => {
+		// Parent-validated native MCP council children wait before Turn 1 so allowed servers appear in discovery,
+		// while non-MCP children register no resources_discover readiness hook.
+		await withIsolatedAgentDir(async () => {
+			// Arrange.
+			const localHost = createTestPiHost();
+			conveneCouncil(localHost.pi, {
+				env: { [COUNCIL_TOOL_ALLOWLIST_ENV]: JSON.stringify(["read", "grep"]) },
+			});
+			expect(localHost.hasHandler("resources_discover")).toBe(false);
+
+			const mcpHost = createTestPiHost();
+			const connected = createDeferred<void>();
+			let allTools = [{ name: "read" }, { name: "codemode" }] as ReturnType<
+				ExtensionAPI["getAllTools"]
+			>;
+			mcpHost.pi.getAllTools = () => allTools;
+			mcpHost.pi.getCommands = () =>
+				[{ sourceInfo: { path: "builtin:mcp" } }] as ReturnType<
+					ExtensionAPI["getCommands"]
+				>;
+			mcpHost.pi.getMcpServers = () => [];
+			mcpHost.pi.getPendingNamespaces = () => [
+				{
+					namespace: { name: "mcp__docs" },
+					ready: connected.promise,
+				},
+			];
+			conveneCouncil(mcpHost.pi, {
+				env: {
+					[COUNCIL_TOOL_ALLOWLIST_ENV]: JSON.stringify([
+						"read",
+						"codemode",
+						"mcp__docs__search",
+					]),
+				},
+			});
+			expect(mcpHost.hasHandler("resources_discover")).toBe(true);
+
+			// Act.
+			let settled = false;
+			const discoverPromise = mcpHost
+				.emitResourcesDiscover({
+					cwd: "/tmp/project",
+					isProjectTrusted: () => false,
+				})
+				.then(() => {
+					settled = true;
+				});
+			await flushMicrotasks();
+			expect(settled).toBe(false);
+			allTools = [
+				...allTools,
+				{
+					name: "mcp__docs__search",
+					exposure: "codemode",
+					namespace: { name: "mcp__docs" },
+				} as ReturnType<ExtensionAPI["getAllTools"]>[number],
+			];
+			connected.resolve();
+			await discoverPromise;
+
+			// Assert.
+			expect(settled).toBe(true);
 		});
 	});
 

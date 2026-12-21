@@ -105,11 +105,7 @@ export default function conveneCouncil(
 	const runtimeEnv = dependencies.env ?? processEnv;
 	const encodedAllowlist = runtimeEnv[COUNCIL_TOOL_ALLOWLIST_ENV];
 	if (encodedAllowlist !== undefined) {
-		// Active-tool actions are unavailable while Pi loads extensions.
-		getAgentRuntimeComposition(pi).publishRestrictiveToolPatterns(
-			"council-policy",
-			decodeCouncilToolAllowlist(encodedAllowlist),
-		);
+		registerCouncilChildPolicy(pi, encodedAllowlist);
 	}
 	const registrationState = readConveneCouncilRegistrationState();
 	if (registrationState.kind === "disabled") {
@@ -161,6 +157,45 @@ export default function conveneCouncil(
 	});
 	registerPackageTool(pi, buildDefinition(advertisedBackground));
 	getAgentRuntimeComposition(pi).publishBaselineToolNames([TOOL_NAME]);
+}
+
+/** Publishes the child ceiling during load and waits best-effort for allowed native MCP discovery. */
+function registerCouncilChildPolicy(
+	pi: ExtensionAPI,
+	encodedAllowlist: string,
+): void {
+	const decodedAllowlist = decodeCouncilToolAllowlist(encodedAllowlist);
+	// Active-tool actions are unavailable while Pi loads extensions.
+	getAgentRuntimeComposition(pi).publishRestrictiveToolPatterns(
+		"council-policy",
+		decodedAllowlist,
+	);
+	// Wait best-effort during resources_discover so parent-validated native MCP servers
+	// appear in Turn 1 discovery without introducing a child RPC failure channel.
+	if (!decodedAllowlist.some(isNativeMcpToolName)) {
+		return;
+	}
+	let activeController: AbortController | undefined;
+	pi.on("session_shutdown", () => {
+		activeController?.abort();
+		activeController = undefined;
+	});
+	pi.on("resources_discover", async (_event, ctx) => {
+		activeController?.abort();
+		const controller = new AbortController();
+		activeController = controller;
+		const signal =
+			ctx.signal !== undefined
+				? AbortSignal.any([ctx.signal, controller.signal])
+				: controller.signal;
+		try {
+			await waitForNativeMcpReadiness(pi, ctx, decodedAllowlist, { signal });
+		} finally {
+			if (activeController === controller) {
+				activeController = undefined;
+			}
+		}
+	});
 }
 
 /** Decodes the parent's tool ceiling, denying all tools on invalid input. */
