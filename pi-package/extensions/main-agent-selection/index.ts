@@ -25,6 +25,8 @@ import { getAgentRegistryWarningReporter } from "../../shared/agent-registry-war
 import {
 	getAgentRuntimeComposition,
 	markAgentRuntimeCompositionStale,
+	type StartupDecision,
+	type StartupDecisionStatus,
 } from "../../shared/agent-runtime-composition";
 import { writeRuntimeDiagnostic } from "../../shared/agent-runtime-diagnostics";
 import {
@@ -35,14 +37,16 @@ import {
 	resolveThinkingLevel,
 	splitModelId,
 } from "../../shared/model-settings";
+import { waitForNativeMcpReadiness } from "../../shared/native-mcp-readiness";
 import type { ReasoningLevel } from "../../shared/reasoning-levels";
 import { buildSelectedAgentContribution } from "../../shared/selected-agent-contribution";
 import { isSingleLineText } from "../../shared/text-contracts";
-import { resolveToolPolicy } from "../../shared/tool-policy";
 import {
-	type ResolvedWorkflowPolicy,
-	resolveWorkflowPolicy,
-} from "../../shared/workflow-policy";
+	classifyToolPolicy,
+	filterAvailableToolInfos,
+	formatAgentToolPolicyIssue,
+} from "../../shared/tool-policy";
+import { resolveWorkflowPolicy } from "../../shared/workflow-policy";
 import { resolveModelSettingsWithAliasesSync } from "../model-aliases/config";
 import { isChildSubagentProcess } from "./environment";
 
@@ -89,15 +93,24 @@ interface MainAgentSelectorKeybindings {
 	matches(data: string, keybinding: MainAgentSelectorKeybinding): boolean;
 }
 
+/** Pi context subset used by selection, including project MCP trust when available. */
 interface MainAgentContext {
+	/** Whether selection may change the next run's loadout immediately. */
 	isIdle(): boolean;
+	/** Project directory for registry and persisted selection lookup. */
 	readonly cwd: string;
+	/** Whether warnings and the selector can use the interactive UI. */
 	readonly hasUI?: boolean;
+	/** Checks whether Pi may read the project MCP configuration. */
+	readonly isProjectTrusted?: () => boolean;
+	/** Current model as the target of an agent's thinking-only override. */
 	readonly model: Model<Api> | undefined;
+	/** Provides session identity and replacement handoff keys. */
 	readonly sessionManager: {
 		getSessionId(): string;
 		getSessionFile(): string | undefined;
 	};
+	/** Displays notices or presents the interactive agent selector. */
 	readonly ui: {
 		custom?<T>(
 			factory: (
@@ -109,6 +122,7 @@ interface MainAgentContext {
 		): Promise<T>;
 		notify(message: string, type?: "info" | "warning" | "error"): void;
 	};
+	/** Resolves configured model IDs within the current session. */
 	readonly modelRegistry: {
 		find(provider: string, modelId: string): Model<Api> | undefined;
 	};
@@ -139,23 +153,52 @@ type SessionReplacementHandoff =
 	| { readonly found: false }
 	| { readonly found: true; readonly activeAgentId: string | null };
 
-/** Separates consumed handoffs from successful agent application for runtime diagnostics. */
-type SessionReplacementRestoreResult =
-	| { readonly handled: false }
-	| { readonly handled: true; readonly applied: boolean };
-
-interface InitializationGate {
-	readonly promise: Promise<void>;
-	readonly resolve: () => void;
-}
-
-type InitializationStatus = "pending" | "ready" | "failed";
-
+/** Gate shared by input and both startup lifecycle hooks. */
 interface SessionRestorationState {
-	readonly initializationGate: InitializationGate;
-	current: Promise<void> | undefined;
-	status: InitializationStatus;
+	/** Settles when selection is no longer waiting on startup. */
+	readonly current: Promise<void>;
+	/** Releases waiting input. */
+	readonly resolve: () => void;
+	/** Blocks input after an unexpected restoration error. */
+	failed: boolean;
 }
+
+/** Creates the gate before Pi can dispatch the first input. */
+function createRestorationState(): SessionRestorationState {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	return { current: promise, resolve, failed: false };
+}
+
+/** Owner key for denying tools while startup policy cannot yet be validated. */
+const PENDING_STARTUP_OWNER = "pending-startup";
+
+/** Fully resolved tool allowlist or the final validation issue, before applying model settings. */
+type ResolvedMainAgentTools =
+	| { readonly tools?: readonly string[] }
+	| { readonly issue: string };
+
+/** Prepared startup choice. Undefined keeps the contribution, while null explicitly clears it. */
+interface StartupSelection {
+	/** Origin of a found agent, used for restoration diagnostics. */
+	readonly source: "flag" | "handoff" | "persisted";
+	/** Agent to apply, or whether the existing contribution should be kept or cleared. */
+	readonly agent?: AgentDefinition | null;
+	/** Lookup or state error to report when the choice is still current. */
+	readonly issue?: string;
+}
+
+/** Runs staged readiness and commits under the original startup attempt. */
+type DiscoverStartup = (ctx: MainAgentContext) => Promise<void>;
+
+/** Result of applying policies and settings for one current selection. */
+type SelectionOutcome =
+	| "applied"
+	| "workflow-policy-error"
+	| "application-error"
+	| "cancelled";
+
+/** Resolves the latest interactive choice from an ID, a menu result, or an explicit clear. */
+type SelectionChoice = string | AgentDefinition | null;
 
 interface SearchableAgentSelectorOptions {
 	readonly options: readonly SelectItem[];
@@ -337,42 +380,52 @@ class SearchableAgentSelector implements Component, Focusable {
 	}
 }
 
-/** Creates the pending gate that covers input before session-start dispatch reaches this extension. */
-function createInitializationGate(): InitializationGate {
-	let resolve: (() => void) | undefined;
-	const promise = new Promise<void>((resolvePromise) => {
-		resolve = resolvePromise;
-	});
-	if (resolve === undefined) {
-		throw new Error("failed to create main-agent initialization gate");
-	}
-	return { promise, resolve };
+/** The current attempt owns preparation and can test its epoch across asynchronous calls. */
+interface SelectionAttempt {
+	/** Aborts a readiness wait immediately when another attempt takes over. */
+	readonly signal: AbortSignal;
+	/** Reports whether this attempt still owns the right to commit. */
+	readonly isCurrent: () => boolean;
 }
 
-/** Publishes one sequential restoration and records its terminal startup status. */
-async function runSessionRestoration(
-	pi: ExtensionAPI,
-	event: unknown,
-	ctx: MainAgentContext,
-	state: SessionRestorationState,
-): Promise<void> {
-	state.status = "pending";
-	const restoration = handleSessionStart(pi, event, ctx);
-	const settled = restoration.then(
-		() => {
-			state.status = "ready";
-		},
-		() => {
-			state.status = "failed";
-		},
-	);
-	state.current = settled;
-	try {
-		await restoration;
-	} finally {
-		await settled;
-		state.initializationGate.resolve();
-		state.current = undefined;
+/** Serializes commits while allowing a new selection to cancel preparation immediately. */
+class SelectionOperations {
+	/** Generation of the most recently accepted attempt or invalidation. */
+	private generation = 0;
+	/** Abort handle for the most recent attempt. */
+	private controller: AbortController | undefined;
+	/** Tail shared by every startup and interactive commit. */
+	private tail = Promise.resolve();
+
+	/** Reads the current generation without taking over an existing attempt. */
+	get epoch(): number {
+		return this.generation;
+	}
+
+	/** Starts a new attempt after dropping any previous prepare. */
+	begin(): SelectionAttempt {
+		this.cancel();
+		const controller = new AbortController();
+		this.controller = controller;
+		const epoch = this.generation;
+		return {
+			signal: controller.signal,
+			isCurrent: () => epoch === this.generation,
+		};
+	}
+
+	/** Invalidates stale work and aborts ongoing readiness observation. */
+	cancel(): void {
+		this.generation++;
+		this.controller?.abort();
+		this.controller = undefined;
+	}
+
+	/** Runs one non-interleaving commit, without letting failures poison the queue. */
+	commit(action: () => Promise<void>): Promise<void> {
+		const result = this.tail.then(action);
+		this.tail = result.catch(() => {});
+		return result;
 	}
 }
 
@@ -385,171 +438,517 @@ export default function mainAgentSelection(pi: ExtensionAPI): void {
 
 	writeRuntimeDiagnostic("main-agent-selection.loaded");
 	const composition = getAgentRuntimeComposition(pi);
-	const initializationGate = createInitializationGate();
-	const restorationState: SessionRestorationState = {
-		initializationGate,
-		current: initializationGate.promise,
-		status: "pending",
-	};
-	let pendingAgent: AgentDefinition | null | undefined;
-	const select = async (
-		agent: AgentDefinition | null,
-		ctx: MainAgentContext,
-	) => {
-		if (!ctx.isIdle()) {
-			pendingAgent = agent;
-			ctx.ui.notify("Agent selection will apply before the next run.", "info");
-			return;
-		}
-		pendingAgent = undefined;
-		await applySelectedMainAgent(pi, ctx, agent);
-	};
-	// Pi can accept editor input before asynchronous session_start handlers settle.
-	pi.on("input", async (_event, ctx) => {
-		await restorationState.current;
-		if (restorationState.status === "failed") {
-			return { action: "handled" };
-		}
-		if (ctx.isIdle() && pendingAgent !== undefined) {
-			await select(pendingAgent, ctx as MainAgentContext);
-		}
-		return { action: "continue" };
-	});
-
-	pi.registerFlag(AGENT_FLAG, {
-		description:
-			"Set main agent for this session (ephemeral, not persisted to disk)",
-		type: "string",
-	});
+	const operations = new SelectionOperations();
+	const startup = new MainAgentStartup(pi, operations);
+	const interactive = new InteractiveSelection(pi, operations);
 	// Pi shows a flag value only to its owner, so run-subagent reads --agent through the composition.
 	composition.setAgentFlagResolver(() => {
 		const value = pi.getFlag(AGENT_FLAG);
 		return typeof value === "string" ? value : undefined;
 	});
-
-	registerSelectionEntries(pi, select);
-
-	pi.on("session_start", async (event, ctx) => {
-		pendingAgent = undefined;
-		await runSessionRestoration(
-			pi,
-			event,
-			ctx as MainAgentContext,
-			restorationState,
-		);
+	pi.registerFlag(AGENT_FLAG, {
+		description:
+			"Set main agent for this session (ephemeral, not persisted to disk)",
+		type: "string",
 	});
 
+	registerSelectionEntries(pi, interactive);
+	// Pi can accept editor input before asynchronous session_start handlers settle.
+	pi.on("input", async (_event, ctx) => {
+		if (!(await startup.allowInput())) {
+			return { action: "handled" };
+		}
+		await interactive.applyQueued(ctx);
+		return { action: "continue" };
+	});
+	pi.on("session_start", async (event, ctx) => {
+		interactive.clearQueued();
+		await startup.start(event, ctx);
+	});
+	pi.on("resources_discover", async (_event, ctx) => {
+		await startup.discover(ctx);
+	});
 	pi.on("session_shutdown", (event, ctx) => {
-		pendingAgent = undefined;
-		handleSessionShutdown(pi, event, ctx as MainAgentContext);
+		operations.cancel();
+		interactive.clearQueued();
+		handleSessionShutdown(pi, event, ctx);
 	});
 }
 
-/** Selects an agent, or queues the selection while a run is active. */
-type SelectAgent = (
-	agent: AgentDefinition | null,
-	ctx: MainAgentContext,
-) => Promise<void>;
-
-/** Registers the command and the shortcut that select a main agent. */
-function registerSelectionEntries(pi: ExtensionAPI, select: SelectAgent): void {
+/** Registers commands independently of their asynchronous selection and persistence logic. */
+function registerSelectionEntries(
+	pi: ExtensionAPI,
+	interactive: InteractiveSelection,
+): void {
 	pi.registerCommand(COMMAND_NAME, {
 		description: "Select the main agent for this working directory",
 		handler: async (args, ctx) => {
-			if (rejectSelectionInLaunchedProcess(pi, ctx as MainAgentContext)) {
+			if (rejectSelectionInLaunchedProcess(pi, ctx)) {
 				return;
 			}
-			const trimmedArgs = args.trim();
-			if (trimmedArgs.toLowerCase() === NO_AGENT_ARGUMENT) {
-				await select(null, ctx as MainAgentContext);
-				return;
+			const id = args.trim();
+			if (id === "") {
+				await interactive.choose(ctx);
+			} else {
+				await interactive.select(
+					id.toLowerCase() === NO_AGENT_ARGUMENT ? null : id,
+					ctx,
+				);
 			}
-
-			await selectMainAgent(
-				pi,
-				ctx as MainAgentContext,
-				trimmedArgs || undefined,
-				select,
-			);
 		},
 	});
-
 	pi.registerShortcut(SHORTCUT, {
 		description: "Select the main agent",
 		handler: async (ctx) => {
-			if (rejectSelectionInLaunchedProcess(pi, ctx as MainAgentContext)) {
-				return;
+			if (!rejectSelectionInLaunchedProcess(pi, ctx)) {
+				await interactive.choose(ctx);
 			}
-			await selectMainAgent(pi, ctx as MainAgentContext, undefined, select);
 		},
 	});
 }
 
-/** Handles selected main-agent restoration for one pi session-start event. */
-async function handleSessionStart(
-	pi: ExtensionAPI,
-	event: unknown,
-	mainContext: MainAgentContext,
-): Promise<void> {
-	writeRuntimeDiagnostic("main-agent-selection.session-start.started", {
-		reason: (event as SessionStartEventLike).reason ?? null,
-		isChildSubagentProcess: isChildSubagentProcess(),
-		cwd: mainContext.cwd,
-	});
-	if (isChildSubagentProcess() || isLaunchedSubagentProcess(pi)) {
-		return;
+/** Resolved choice that can be reapplied when the next input finds Pi idle. */
+interface QueuedSelection {
+	/** Agent to apply; null clears the selection. */
+	readonly agent: AgentDefinition | null;
+	/** Registry notices held until the choice actually commits. */
+	readonly warnings: readonly string[];
+}
+
+/** Owns session-local interactive choices and persists only committed selections. */
+class InteractiveSelection {
+	/** Latest valid choice while Pi is busy. */
+	private pending: QueuedSelection | undefined;
+
+	/** Uses the runtime's shared attempt and commit ordering. */
+	constructor(
+		private readonly pi: ExtensionAPI,
+		private readonly operations: SelectionOperations,
+	) {}
+
+	/** Discards choices belonging to a replaced or closed session. */
+	clearQueued(): void {
+		this.pending = undefined;
 	}
 
-	const agentFlag = pi.getFlag(AGENT_FLAG);
-	if (typeof agentFlag === "string") {
-		await applyEphemeralAgent(pi, mainContext, agentFlag);
-		writeRuntimeDiagnostic(
-			"main-agent-selection.session-start.ephemeral-applied",
-			{
-				agentFlag,
-				activeAgentId:
-					getAgentRuntimeComposition(pi).getSelectedAgentContribution()?.agent
-						?.id ?? null,
-			},
-		);
-		return;
+	/** Applies the latest queued choice before the next idle input. */
+	async applyQueued(ctx: MainAgentContext): Promise<void> {
+		if (ctx.isIdle() && this.pending !== undefined) {
+			await this.select(this.pending.agent, ctx, this.pending.warnings);
+		}
 	}
 
-	const replacementRestore = await restoreSessionReplacementMainAgent(
-		pi,
-		event,
-		mainContext,
-	);
-	if (replacementRestore.handled) {
-		if (replacementRestore.applied) {
-			writeRuntimeDiagnostic(
-				"main-agent-selection.session-start.handoff-restored",
-				{
-					reason: (event as SessionStartEventLike).reason ?? null,
-					activeAgentId:
-						getAgentRuntimeComposition(pi).getSelectedAgentContribution()?.agent
-							?.id ?? null,
-				},
+	/** Opens the selector without replacing an earlier valid choice until the user picks one. */
+	async choose(ctx: MainAgentContext): Promise<void> {
+		const epoch = this.operations.epoch;
+		const warnings: string[] = [];
+		const agents = await loadSelectableAgents(ctx, warnings);
+		if (epoch !== this.operations.epoch) {
+			return;
+		}
+		reportRegistryWarnings(this.pi, ctx, warnings);
+		const id = await promptForAgent(this.pi, ctx, agents);
+		if (id === undefined || epoch !== this.operations.epoch) {
+			return;
+		}
+		const agent = id === null ? null : findAgentById(agents, id);
+		if (agent !== undefined) {
+			await this.select(agent, ctx);
+		}
+	}
+
+	/** Resolves the latest choice, waits for its tools, and queues it for serialized commit. */
+	async select(
+		choice: SelectionChoice,
+		ctx: MainAgentContext,
+		warnings: readonly string[] = [],
+	): Promise<void> {
+		const attempt = this.operations.begin();
+		const collectedWarnings = [...warnings];
+		const agent =
+			typeof choice === "string"
+				? await findSelectableAgent(ctx, choice, collectedWarnings)
+				: choice;
+		if (!attempt.isCurrent()) {
+			return;
+		}
+		if (agent === undefined) {
+			reportRegistryWarnings(this.pi, ctx, collectedWarnings);
+			reportIssue(ctx, `agent ${choice} was not found`);
+			return;
+		}
+
+		const prepared = { agent, warnings: collectedWarnings };
+		if (!ctx.isIdle()) {
+			this.queue(ctx, prepared);
+			return;
+		}
+		this.clearQueued();
+		const patterns = agent?.tools;
+		const initial = classifyMainAgentTools(this.pi, patterns);
+		const tools =
+			initial.kind === "needs_native_mcp" && patterns !== undefined
+				? await resolveAfterNativeMcp(this.pi, ctx, patterns, attempt)
+				: finishToolClassification(initial);
+
+		if (tools !== undefined) {
+			await this.operations.commit(() =>
+				this.apply(ctx, prepared, { tools, attempt }),
 			);
 		}
-		return;
 	}
 
+	/** Replaces, rather than appends to, the next idle selection. */
+	private queue(ctx: MainAgentContext, prepared: QueuedSelection): void {
+		this.pending = prepared;
+		ctx.ui.notify("Agent selection will apply before the next run.", "info");
+	}
+
+	/** Applies and persists only if the choice still owns selection when its commit starts. */
+	private async apply(
+		ctx: MainAgentContext,
+		choice: QueuedSelection,
+		commit: SelectionCommit,
+	): Promise<void> {
+		const { agent, warnings } = choice;
+		const { isCurrent } = commit.attempt;
+		if (!isCurrent()) {
+			return;
+		}
+		// A run may have begun during discovery or while the previous commit finished.
+		if (!ctx.isIdle()) {
+			this.queue(ctx, choice);
+			return;
+		}
+		const outcome = await applyAgentSelection(this.pi, ctx, agent, commit);
+		if (!isCurrent()) {
+			return;
+		}
+		reportRegistryWarnings(this.pi, ctx, warnings);
+		if (outcome === "applied" || outcome === "application-error") {
+			await writeSelectedAgentState(
+				{
+					cwd: normalizeCwd(ctx.cwd),
+					activeAgentId: outcome === "applied" ? (agent?.id ?? null) : null,
+				},
+				isCurrent,
+			);
+		}
+	}
+}
+
+/** Inputs to the irreversible part of selection, with an epoch check after each yield. */
+interface SelectionCommit {
+	/** Tool policy validated during prepare. */
+	readonly tools: ResolvedMainAgentTools;
+	/** Epoch owner for the pending model and persistence writes. */
+	readonly attempt: SelectionAttempt;
+}
+
+/** Owns main-agent startup's input gate and its one deferred discovery operation. */
+class MainAgentStartup {
+	/** Gate for the current session, created before its first input. */
+	private restoration = createRestorationState();
+	/** Whether the initial input gate has already been used by a startup. */
+	private hasStarted = false;
+	/** Work to start only after Pi has dispatched all session_start handlers. */
+	private discoverStartup: DiscoverStartup | undefined;
+	/** Identity of this extension's published decision, never another extension's. */
+	private decision: Promise<StartupDecision> | undefined;
+
+	/** Creates the initial input gate before Pi reaches session_start. */
+	constructor(
+		private readonly pi: ExtensionAPI,
+		private readonly operations: SelectionOperations,
+	) {}
+
+	/** Gates input on the current session even if a replacement occurs during the wait. */
+	async allowInput(): Promise<boolean> {
+		const state = this.restoration;
+		await state.current;
+		return state === this.restoration ? !state.failed : this.allowInput();
+	}
+
+	/** Resolves startup immediately or stages readiness without starting the MCP clock. */
+	async start(
+		event: SessionStartEventLike,
+		ctx: MainAgentContext,
+	): Promise<void> {
+		const attempt = this.operations.begin();
+		if (this.hasStarted) {
+			this.restoration = createRestorationState();
+		}
+		this.hasStarted = true;
+		const lifecycle = this.createLifecycle(attempt);
+		const warnings: string[] = [];
+		const commit = async (
+			choice: StartupSelection,
+			tools: ResolvedMainAgentTools,
+		) => {
+			await this.operations.commit(async () => {
+				if (!attempt.isCurrent()) {
+					return;
+				}
+				reportRegistryWarnings(this.pi, ctx, warnings);
+				if (choice.issue !== undefined) {
+					reportIssue(ctx, choice.issue);
+				}
+				const outcome = await applyAgentSelection(this.pi, ctx, choice.agent, {
+					attempt,
+					tools,
+				});
+				if (attempt.isCurrent()) {
+					reportStartupResult(this.pi, event.reason, choice, outcome);
+					lifecycle.finish(outcome === "applied" ? "ready" : "fallback");
+				}
+			});
+		};
+		try {
+			const choice = await prepareStartupSelection(
+				this.pi,
+				event,
+				ctx,
+				warnings,
+			);
+			if (!attempt.isCurrent()) {
+				return;
+			}
+			if (choice === undefined) {
+				lifecycle.finish("ready");
+				return;
+			}
+			const patterns = choice.agent?.tools;
+			const initial = classifyMainAgentTools(this.pi, patterns);
+			if (initial.kind === "needs_native_mcp" && patterns !== undefined) {
+				lifecycle.stage(patterns, (tools) => commit(choice, tools));
+			} else {
+				await commit(choice, finishToolClassification(initial));
+			}
+		} catch (error) {
+			lifecycle.fail(error);
+		}
+	}
+
+	/** Claims staged work once, leaving cancellation active during its discovery. */
+	async discover(ctx: MainAgentContext): Promise<void> {
+		const discover = this.discoverStartup;
+		this.discoverStartup = undefined;
+		await discover?.(ctx);
+	}
+
+	/** Binds the input gate and shared decision to one owner and releases both on cancellation. */
+	private createLifecycle(attempt: SelectionAttempt) {
+		const composition = getAgentRuntimeComposition(this.pi);
+		if (
+			this.decision !== undefined &&
+			composition.getPendingStartupDecision() === this.decision
+		) {
+			composition.allocateStartupDecisionEpoch();
+		}
+		this.decision = undefined;
+		const state = this.restoration;
+		let decision:
+			| ReturnType<typeof Promise.withResolvers<StartupDecision>>
+			| undefined;
+		const finish = (status: StartupDecisionStatus) => {
+			attempt.signal.removeEventListener("abort", cancel);
+			if (decision !== undefined) {
+				this.discoverStartup = undefined;
+				composition.setRestrictiveToolPatterns(
+					PENDING_STARTUP_OWNER,
+					undefined,
+				);
+				decision.resolve({ status });
+			}
+			state.resolve();
+		};
+		const cancel = () => finish("cancelled");
+		attempt.signal.addEventListener("abort", cancel, { once: true });
+		const fail = (error: unknown) => {
+			if (attempt.isCurrent()) {
+				state.failed = true;
+				finish("fallback");
+				throw error;
+			}
+		};
+		return {
+			finish,
+			fail,
+			stage: (
+				patterns: readonly string[],
+				commit: (tools: ResolvedMainAgentTools) => Promise<void>,
+			) => {
+				// Pi has not yet finished session_start dispatch. Observe only in resources_discover.
+				const epoch = composition.allocateStartupDecisionEpoch();
+				decision = Promise.withResolvers<StartupDecision>();
+				this.decision = decision.promise;
+				composition.registerStartupDecision(epoch, decision.promise);
+				composition.setRestrictiveToolPatterns(PENDING_STARTUP_OWNER, []);
+				this.discoverStartup = async (ctx) => {
+					try {
+						const tools = await resolveAfterNativeMcp(
+							this.pi,
+							ctx,
+							patterns,
+							attempt,
+						);
+						if (tools !== undefined) {
+							await commit(tools);
+						}
+					} catch (error) {
+						fail(error);
+					}
+				};
+			},
+		};
+	}
+}
+
+/** Reads the startup candidate without applying a model or changing selected-agent state. */
+async function prepareStartupSelection(
+	pi: ExtensionAPI,
+	event: SessionStartEventLike,
+	ctx: MainAgentContext,
+	warnings: string[],
+): Promise<StartupSelection | undefined> {
+	writeRuntimeDiagnostic("main-agent-selection.session-start.started", {
+		reason: event.reason ?? null,
+		isChildSubagentProcess: isChildSubagentProcess(),
+		cwd: ctx.cwd,
+	});
+	if (isChildSubagentProcess() || isLaunchedSubagentProcess(pi)) {
+		return undefined;
+	}
+
+	const flag = pi.getFlag(AGENT_FLAG);
+	if (typeof flag === "string") {
+		if (flag.toLowerCase() === NO_AGENT_ARGUMENT) {
+			return { source: "flag", agent: null };
+		}
+		const agent = await findSelectableAgent(ctx, flag, warnings);
+		return agent === undefined
+			? { source: "flag", issue: `agent ${flag} was not found` }
+			: { source: "flag", agent };
+	}
+
+	const handoff = readStartupHandoff(event, ctx);
+	if (handoff.found) {
+		const agents =
+			handoff.activeAgentId === null
+				? []
+				: await loadSelectableAgents(ctx, warnings);
+		return resolveRestoredChoice("handoff", handoff.activeAgentId, agents);
+	}
 	if (!shouldRestoreSelectedMainAgent(event)) {
 		writeRuntimeDiagnostic("main-agent-selection.session-start.skipped", {
-			reason: (event as SessionStartEventLike).reason ?? null,
+			reason: event.reason ?? null,
 		});
-		return;
+		return undefined;
 	}
+	return readPersistedChoice(ctx, warnings);
+}
 
-	await restoreSelectedMainAgent(pi, mainContext);
-	writeRuntimeDiagnostic("main-agent-selection.session-start.completed", {
-		reason: (event as SessionStartEventLike).reason ?? null,
-		activeAgentId:
-			getAgentRuntimeComposition(pi).getSelectedAgentContribution()?.agent
-				?.id ?? null,
-		activeTools: pi.getActiveTools(),
+/** Consumes the matching session replacement handoff once, if present. */
+function readStartupHandoff(
+	event: SessionStartEventLike,
+	ctx: MainAgentContext,
+): SessionReplacementHandoff {
+	const handoffKey = getSessionReplacementStartHandoffKey(event, ctx);
+	if (handoffKey === undefined) {
+		return { found: false };
+	}
+	const handoff = consumeSessionReplacementHandoff(handoffKey);
+	writeRuntimeDiagnostic("main-agent-selection.handoff.consumed", {
+		handoffKey,
+		found: handoff.found,
+		activeAgentId: handoff.found ? handoff.activeAgentId : null,
 	});
+	return handoff;
+}
+
+/** Reads the session's disk selection and scans the registry even when no ID is saved. */
+async function readPersistedChoice(
+	ctx: MainAgentContext,
+	warnings: string[],
+): Promise<StartupSelection> {
+	const agents = await loadSelectableAgents(ctx, warnings);
+	const cwd = normalizeCwd(ctx.cwd);
+	const state = await readSelectedAgentState(cwd);
+	writeRuntimeDiagnostic("main-agent-selection.restore.state-read", {
+		cwd,
+		stateKind: state.kind,
+		activeAgentId: state.kind === "valid" ? state.state.activeAgentId : null,
+		issue: state.kind === "invalid" ? state.issue : null,
+	});
+	if (state.kind === "invalid") {
+		return { source: "persisted", agent: null, issue: state.issue };
+	}
+	return resolveRestoredChoice(
+		"persisted",
+		state.kind === "valid" ? state.state.activeAgentId : null,
+		agents,
+	);
+}
+
+/** Restores an ID or explicitly clears invalid persisted and handed-off choices. */
+function resolveRestoredChoice(
+	source: "persisted" | "handoff",
+	id: string | null,
+	agents: readonly AgentDefinition[],
+): StartupSelection {
+	if (id === null) {
+		return { source, agent: null };
+	}
+	const agent = findAgentById(agents, id);
+	return agent === undefined
+		? { source, agent: null, issue: `selected agent ${id} was not found` }
+		: { source, agent };
+}
+
+/** Reports the completed restoration without publishing success for a failed application. */
+function reportStartupResult(
+	pi: ExtensionAPI,
+	reason: string | undefined,
+	choice: StartupSelection,
+	outcome: SelectionOutcome,
+): void {
+	const activeAgentId =
+		getAgentRuntimeComposition(pi).getSelectedAgentContribution()?.agent?.id ??
+		null;
+	switch (choice.source) {
+		case "flag":
+			writeRuntimeDiagnostic(
+				"main-agent-selection.session-start.ephemeral-applied",
+				{
+					agentFlag: pi.getFlag(AGENT_FLAG) ?? null,
+					activeAgentId,
+				},
+			);
+			break;
+		case "handoff":
+			if (outcome === "applied") {
+				writeRuntimeDiagnostic(
+					"main-agent-selection.session-start.handoff-restored",
+					{
+						reason: reason ?? null,
+						activeAgentId,
+					},
+				);
+			}
+			break;
+		case "persisted":
+			if (outcome === "applied" && choice.agent != null) {
+				writeRuntimeDiagnostic("main-agent-selection.restore.applied", {
+					activeAgentId,
+					activeTools: pi.getActiveTools(),
+				});
+			}
+			writeRuntimeDiagnostic("main-agent-selection.session-start.completed", {
+				reason: reason ?? null,
+				activeAgentId,
+				activeTools: pi.getActiveTools(),
+			});
+	}
 }
 
 /** Handles selected main-agent handoff capture for one pi session-shutdown event. */
@@ -618,49 +1017,6 @@ function captureSessionReplacementMainAgent(
 		activeAgentId,
 	});
 	getSessionReplacementHandoffStore().set(handoffKey, activeAgentId);
-}
-
-/** Restores a replacement-runtime handoff without consulting or rewriting persisted selected-agent state. */
-async function restoreSessionReplacementMainAgent(
-	pi: ExtensionAPI,
-	event: unknown,
-	mainContext: MainAgentContext,
-): Promise<SessionReplacementRestoreResult> {
-	const handoffKey = getSessionReplacementStartHandoffKey(event, mainContext);
-	if (handoffKey === undefined) {
-		return { handled: false };
-	}
-
-	const handoff = consumeSessionReplacementHandoff(handoffKey);
-	writeRuntimeDiagnostic("main-agent-selection.handoff.consumed", {
-		handoffKey,
-		found: handoff.found,
-		activeAgentId: handoff.found ? handoff.activeAgentId : null,
-	});
-	if (!handoff.found) {
-		return { handled: false };
-	}
-	if (handoff.activeAgentId === null) {
-		getAgentRuntimeComposition(pi).clearSelectedAgentContribution();
-		return { handled: true, applied: true };
-	}
-
-	const activeAgentId = handoff.activeAgentId;
-	const agents = await loadSelectableAgents(pi, mainContext);
-	const agent = agents.find((candidate) =>
-		agentIdMatches(candidate.id, activeAgentId),
-	);
-	if (agent === undefined) {
-		reportIssue(
-			mainContext,
-			`selected agent ${handoff.activeAgentId} was not found`,
-		);
-		getAgentRuntimeComposition(pi).clearSelectedAgentContribution();
-		return { handled: true, applied: true };
-	}
-
-	const application = await applyAgentSelection(pi, mainContext, agent);
-	return { handled: true, applied: application === "applied" };
 }
 
 /** Returns true when pi replaces the runtime without changing the current main-agent selection. */
@@ -754,131 +1110,50 @@ function isMainAgentSelectionDisabled(): boolean {
 	}
 }
 
-/** Restores the persisted main-agent state before prompts depend on it. */
-async function restoreSelectedMainAgent(
-	pi: ExtensionAPI,
-	mainContext: MainAgentContext,
-): Promise<void> {
-	const composition = getAgentRuntimeComposition(pi);
-	const normalizedCwd = normalizeCwd(mainContext.cwd);
-	const agents = await loadSelectableAgents(pi, mainContext);
-	const state = await readSelectedAgentState(normalizedCwd);
-	writeRuntimeDiagnostic("main-agent-selection.restore.state-read", {
-		cwd: normalizedCwd,
-		stateKind: state.kind,
-		activeAgentId: state.kind === "valid" ? state.state.activeAgentId : null,
-		issue: state.kind === "invalid" ? state.issue : null,
-	});
-	if (state.kind === "missing") {
-		composition.clearSelectedAgentContribution();
-		return;
-	}
-	if (state.kind === "invalid") {
-		composition.clearSelectedAgentContribution();
-		reportIssue(mainContext, state.issue);
-		return;
-	}
-	if (state.state.activeAgentId === null) {
-		composition.clearSelectedAgentContribution();
-		return;
-	}
-
-	const activeAgentId = state.state.activeAgentId;
-	const agent = agents.find((candidate) =>
-		agentIdMatches(candidate.id, activeAgentId),
-	);
-	if (agent === undefined) {
-		reportIssue(
-			mainContext,
-			`selected agent ${state.state.activeAgentId} was not found`,
-		);
-		composition.clearSelectedAgentContribution();
-		return;
-	}
-
-	const application = await applyAgentSelection(pi, mainContext, agent);
-	if (application !== "applied") {
-		return;
-	}
-	writeRuntimeDiagnostic("main-agent-selection.restore.applied", {
-		activeAgentId: agent.id,
-		activeTools: pi.getActiveTools(),
-	});
-}
-
-/** Selects a main agent by explicit ID or interactive UI choice. */
-async function selectMainAgent(
-	pi: ExtensionAPI,
-	ctx: MainAgentContext,
-	explicitAgentId: string | undefined,
-	select: (
-		agent: AgentDefinition | null,
-		ctx: MainAgentContext,
-	) => Promise<void>,
-): Promise<void> {
-	const agents = await loadSelectableAgents(pi, ctx);
-	const selectedAgentId =
-		explicitAgentId ?? (await promptForAgent(pi, ctx, agents));
-	if (selectedAgentId === undefined) {
-		return;
-	}
-	if (selectedAgentId === null) {
-		await select(null, ctx);
-		return;
-	}
-
-	const agent = agents.find((candidate) =>
-		agentIdMatches(candidate.id, selectedAgentId),
-	);
-	if (agent === undefined) {
-		reportIssue(ctx, `agent ${selectedAgentId} was not found`);
-		return;
-	}
-
-	await select(agent, ctx);
-}
-
-/** Applies and persists a resolved selection only when no previous run is using it. */
-async function applySelectedMainAgent(
-	pi: ExtensionAPI,
-	ctx: MainAgentContext,
-	agent: AgentDefinition | null,
-): Promise<void> {
-	if (agent === null) {
-		await selectNoMainAgent(pi, ctx);
-		return;
-	}
-	const normalizedCwd = normalizeCwd(ctx.cwd);
-	const application = await applyAgentSelection(pi, ctx, agent);
-	if (application === "workflow-policy-error") {
-		return;
-	}
-	if (application === "application-error") {
-		await writeSelectedAgentState({
-			cwd: normalizedCwd,
-			activeAgentId: null,
-		});
-		return;
-	}
-
-	await writeSelectedAgentState({
-		cwd: normalizedCwd,
-		activeAgentId: agent.id,
-	});
-}
-
-/** Loads agents that can be used as top-level main agents for the active project registry. */
+/** Loads selectable definitions and defers registry warnings to the active selection. */
 async function loadSelectableAgents(
-	pi: ExtensionAPI,
 	ctx: MainAgentContext,
+	warnings: string[],
 ): Promise<AgentDefinition[]> {
-	const agents = await loadAgentDefinitions(
-		ctx.cwd,
-		getAgentRegistryWarningReporter(pi, ctx),
+	const agents = await loadAgentDefinitions(ctx.cwd, (warning) =>
+		warnings.push(warning),
 	);
 	return agents.filter(
 		(agent) => agent.type === "main" || agent.type === "both",
 	);
+}
+
+/** Finds an explicit agent by the registry's normalized ID. */
+async function findSelectableAgent(
+	ctx: MainAgentContext,
+	id: string,
+	warnings: string[],
+): Promise<AgentDefinition | undefined> {
+	const agents = await loadSelectableAgents(ctx, warnings);
+	return findAgentById(agents, id);
+}
+
+/** Looks up normalized agent IDs in either a loaded registry or an interactive menu. */
+function findAgentById(
+	agents: readonly AgentDefinition[],
+	id: string,
+): AgentDefinition | undefined {
+	return agents.find((candidate) => agentIdMatches(candidate.id, id));
+}
+
+/** Delivers only warnings from a current selection through the shared session reporter. */
+function reportRegistryWarnings(
+	pi: ExtensionAPI,
+	ctx: MainAgentContext,
+	warnings: readonly string[],
+): void {
+	if (warnings.length === 0) {
+		return;
+	}
+	const report = getAgentRegistryWarningReporter(pi, ctx);
+	for (const warning of warnings) {
+		report(warning);
+	}
 }
 
 /** Prompts the user to choose an agent and maps the selected label back to an agent ID. */
@@ -940,37 +1215,42 @@ async function promptForAgent(
 	return selected === NO_AGENT_VALUE ? null : selected;
 }
 
-/** Stores the explicit no-agent state and removes the main-agent runtime contribution. */
-async function selectNoMainAgent(
-	pi: ExtensionAPI,
-	ctx: MainAgentContext,
-): Promise<void> {
-	const normalizedCwd = normalizeCwd(ctx.cwd);
-	getAgentRuntimeComposition(pi).clearSelectedAgentContribution();
-
-	await writeSelectedAgentState({
-		cwd: normalizedCwd,
-		activeAgentId: null,
-	});
-}
-
-/** Applies selected agent model, thinking, and runtime composition contribution. */
+/** Applies already-validated tools only after workflow and model settings are accepted. */
 async function applyAgentSelection(
 	pi: ExtensionAPI,
 	ctx: MainAgentContext,
-	agent: AgentDefinition,
-): Promise<"applied" | "workflow-policy-error" | "application-error"> {
+	agent: AgentDefinition | null | undefined,
+	{ tools, attempt: { isCurrent } }: SelectionCommit,
+): Promise<SelectionOutcome> {
+	if (agent === undefined) {
+		return "applied";
+	}
+	if (agent === null) {
+		clearMainAgentSelection(pi);
+		return "applied";
+	}
 	writeRuntimeDiagnostic("main-agent-selection.apply.started", {
 		agentId: agent.id,
 		promptLength: agent.prompt.length,
 		configuredTools: agent.tools ?? null,
 		configuredWorkflows: agent.workflows ?? null,
 		configuredSubagents: agent.agents ?? null,
-		availableTools: pi.getAllTools().map((tool) => tool.name),
+		availableTools: filterAvailableToolInfos(pi.getAllTools()).map(
+			(tool) => tool.name,
+		),
 	});
-	const policies = resolveMainAgentPolicies(pi, ctx, agent);
-	if (policies.kind === "error") {
-		return policies.outcome;
+	if ("issue" in tools) {
+		clearMainAgentSelection(pi);
+		reportIssue(
+			ctx,
+			formatAgentToolPolicyIssue(agent.id, agent.filePath, tools.issue),
+		);
+		return "application-error";
+	}
+	const workflows = resolveWorkflowPolicy(agent.workflows);
+	if (workflows.kind === "error") {
+		reportIssue(ctx, workflows.issue);
+		return "workflow-policy-error";
 	}
 
 	const resolvedThinking = resolveConfiguredThinking(ctx, agent);
@@ -980,7 +1260,17 @@ async function applyAgentSelection(
 		return "application-error";
 	}
 
-	const modelIssue = await applyConfiguredModel(pi, ctx, agent);
+	const modelIssue = await applyConfiguredModel(pi, ctx, agent).catch(
+		(error: unknown) => {
+			if (isCurrent()) {
+				throw error;
+			}
+		},
+	);
+	// Pi's setter cannot be interrupted after invocation, but no stale settings or state follow it.
+	if (!isCurrent()) {
+		return "cancelled";
+	}
 	if (modelIssue !== undefined) {
 		clearMainAgentSelection(pi);
 		reportIssue(ctx, modelIssue);
@@ -999,12 +1289,15 @@ async function applyAgentSelection(
 
 	writeRuntimeDiagnostic("main-agent-selection.apply.resolved", {
 		agentId: agent.id,
-		resolvedTools: policies.tools ?? null,
-		resolvedWorkflows: policies.workflows ?? null,
+		resolvedTools: tools.tools ?? null,
+		resolvedWorkflows: workflows.policy ?? null,
 		configuredSubagents: agent.agents ?? null,
 	});
 	getAgentRuntimeComposition(pi).setSelectedAgentContribution(
-		buildSelectedAgentContribution(agent, policies),
+		buildSelectedAgentContribution(agent, {
+			...tools,
+			workflows: workflows.policy,
+		}),
 	);
 	return "applied";
 }
@@ -1082,55 +1375,67 @@ async function applyConfiguredModel(
 		: `model ${resolvedSettings.settings.id} could not be applied`;
 }
 
-/** Resolves tool and workflow policy before model or runtime-composition side effects. */
-function resolveMainAgentPolicies(
+/** Classifies the live usable catalog; an omitted list does not impose a restriction. */
+function classifyMainAgentTools(
 	pi: ExtensionAPI,
-	ctx: MainAgentContext,
-	agent: AgentDefinition,
-):
-	| {
-			readonly kind: "resolved";
-			readonly tools?: readonly string[];
-			readonly workflows: ResolvedWorkflowPolicy;
-	  }
-	| {
-			readonly kind: "error";
-			readonly outcome: "workflow-policy-error" | "application-error";
-	  } {
-	const workflows = resolveWorkflowPolicy(agent.workflows);
-	if (workflows.kind === "error") {
-		reportIssue(ctx, workflows.issue);
-		return { kind: "error", outcome: "workflow-policy-error" };
-	}
-	const tools = resolveMainAgentTools(pi, agent);
-	if ("issue" in tools) {
-		clearMainAgentSelection(pi);
-		reportIssue(ctx, tools.issue);
-		return { kind: "error", outcome: "application-error" };
-	}
-	return {
-		kind: "resolved",
-		...(tools.tools === undefined ? {} : { tools: tools.tools }),
-		workflows: workflows.policy,
-	};
+	patterns: readonly string[] | undefined,
+) {
+	return patterns === undefined
+		? { kind: "unrestricted" as const }
+		: classifyToolPolicy(
+				patterns,
+				filterAvailableToolInfos(pi.getAllTools()).map((tool) => tool.name),
+			);
 }
 
-/** Resolves a main-agent tool policy through the same exact-name and wildcard rules used by subagents. */
-function resolveMainAgentTools(
+/** Converts remaining matches or strict misses to the final commit input. */
+function finishToolClassification(
+	classification: ReturnType<typeof classifyMainAgentTools>,
+): ResolvedMainAgentTools {
+	switch (classification.kind) {
+		case "unrestricted":
+			return {};
+		case "matched":
+			return { tools: classification.tools };
+		case "needs_native_mcp":
+			return {
+				issue: `tool pattern ${classification.patterns[0]} did not match any available tool`,
+			};
+		case "invalid":
+		case "unmatched":
+			return { issue: classification.issue };
+	}
+}
+
+/** Waits under the shared MCP deadline, then validates the entire policy against the live catalog. */
+async function resolveAfterNativeMcp(
 	pi: ExtensionAPI,
-	agent: AgentDefinition,
-): { readonly tools?: readonly string[] } | { readonly issue: string } {
-	if (agent.tools === undefined) {
-		return {};
+	ctx: MainAgentContext,
+	patterns: readonly string[],
+	{ signal, isCurrent }: SelectionAttempt,
+): Promise<ResolvedMainAgentTools | undefined> {
+	const readiness = await waitForNativeMcpReadiness(
+		pi,
+		{
+			cwd: ctx.cwd,
+			isProjectTrusted: () => ctx.isProjectTrusted?.() ?? false,
+		},
+		patterns,
+		{ signal },
+	).catch((error: unknown) => {
+		if (isCurrent()) {
+			throw error;
+		}
+		return { status: "aborted" as const };
+	});
+	if (!isCurrent() || readiness.status === "aborted") {
+		return undefined;
 	}
-
-	const availableToolNames = pi.getAllTools().map((tool) => tool.name);
-	const resolved = resolveToolPolicy(agent.tools, availableToolNames);
-	if ("issue" in resolved) {
-		return resolved;
+	const final = classifyMainAgentTools(pi, patterns);
+	if (final.kind === "needs_native_mcp" && readiness.status === "timed_out") {
+		return { issue: readiness.issue };
 	}
-
-	return { tools: resolved.tools };
+	return finishToolClassification(final);
 }
 
 /** Resolves provider/model IDs through the session model registry. */
@@ -1235,9 +1540,14 @@ function parseSelectedAgentState(
 /** Persists selected-agent state without runtime model, thinking, or tool data. */
 async function writeSelectedAgentState(
 	state: SelectedAgentState,
+	isCurrent: () => boolean,
 ): Promise<void> {
 	const stateDir = selectedAgentStateDir();
 	await mkdir(stateDir, { recursive: true });
+	// Directory creation can yield before the state write has actually started.
+	if (!isCurrent()) {
+		return;
+	}
 	await writeFile(
 		selectedAgentStatePath(state.cwd),
 		JSON.stringify(state, null, 2),
@@ -1328,32 +1638,6 @@ function reportIssue(ctx: MainAgentContext, issue: string): void {
 	}
 
 	ctx.ui.notify(`${ISSUE_PREFIX} ${issue}`, "warning");
-}
-
-/**
- * Applies a main agent for the current session only, without persisting
- * the selection to disk. Used by the --agent CLI flag.
- * When agentId is "none", clears the selected-agent contribution.
- * When the agent ID is not found, reports an error without changing state.
- */
-async function applyEphemeralAgent(
-	pi: ExtensionAPI,
-	ctx: MainAgentContext,
-	agentId: string,
-): Promise<void> {
-	if (agentId.toLowerCase() === NO_AGENT_ARGUMENT) {
-		getAgentRuntimeComposition(pi).clearSelectedAgentContribution();
-		return;
-	}
-	const agents = await loadSelectableAgents(pi, ctx);
-	const agent = agents.find((candidate) =>
-		agentIdMatches(candidate.id, agentId),
-	);
-	if (agent === undefined) {
-		reportIssue(ctx, `agent ${agentId} was not found`);
-		return;
-	}
-	await applyAgentSelection(pi, ctx, agent);
 }
 
 /** Returns true when an object contains only keys from a finite set. */

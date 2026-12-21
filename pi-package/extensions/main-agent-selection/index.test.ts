@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, jest, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	mkdir,
@@ -13,7 +13,9 @@ import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { adaptPromptHandler } from "../../../test/support/prompt-handlers";
+import { createTempDir } from "../../../test/support/temp-dir";
 import { getAgentRuntimeComposition } from "../../shared/agent-runtime-composition";
+import { DEFAULT_NATIVE_MCP_READINESS_TIMEOUT_MS } from "../../shared/native-mcp-readiness";
 import { SUBAGENT_AGENT_ID_ENV } from "../../shared/subagent-environment";
 import { publishWorkflowCatalogPolicy } from "../../shared/workflow-policy";
 import mainAgentSelection from "./index";
@@ -120,7 +122,12 @@ interface ExtensionApiFake extends ExtensionAPI {
 	readonly flagValues: Map<string, boolean | string>;
 }
 
+/** Inputs for isolated catalog observation and selection commits. */
 interface ExtensionApiFakeOptions {
+	/** Reads the live namespace list for readiness observation. */
+	readonly pendingNamespaces?: ExtensionAPI["getPendingNamespaces"];
+	/** Resolves when the fake model setter has started. */
+	readonly modelStarted?: () => void;
 	readonly setModelResult?: boolean | Promise<boolean>;
 	readonly setModelResults?: readonly boolean[];
 	readonly activeTools?: readonly string[];
@@ -144,6 +151,8 @@ interface KeybindingsFake {
 }
 
 interface CommandContextFake {
+	/** Reports whether project MCP configuration can be used. */
+	isProjectTrusted(): boolean;
 	isIdle(): boolean;
 	readonly cwd: string;
 	readonly hasUI?: boolean;
@@ -266,6 +275,7 @@ function createExtensionApiFake(
 		},
 		async setModel(model: Model<Api>): Promise<boolean> {
 			setModelCalls.push(model);
+			options.modelStarted?.();
 			return setModelResults.shift() ?? options.setModelResult ?? true;
 		},
 		setThinkingLevel(level: string): void {
@@ -287,9 +297,13 @@ function createExtensionApiFake(
 		getActiveTools(): string[] {
 			return [...currentActiveTools];
 		},
-		getCommands(): never[] {
-			return [];
+		getCommands() {
+			return options.pendingNamespaces === undefined
+				? []
+				: [{ sourceInfo: { path: "builtin:mcp" } }];
 		},
+		getPendingNamespaces: options.pendingNamespaces ?? (() => []),
+		getMcpServers: () => [],
 		getThinkingLevel(): string {
 			return currentThinkingLevel;
 		},
@@ -320,7 +334,7 @@ async function withIsolatedAgentDir<T>(
 	const previousAgentDir = process.env[AGENT_DIR_ENV];
 	const previousAgentSuiteDir = process.env[AGENT_SUITE_DIR_ENV];
 	const previousSubagentAgentId = process.env[SUBAGENT_AGENT_ID_ENV];
-	const agentDir = await mkdtemp(join(tmpdir(), "pi-main-agent-selection-"));
+	const { path: agentDir, remove } = createTempDir("pi-main-agent-selection-");
 
 	process.env[AGENT_DIR_ENV] = agentDir;
 	delete process.env[AGENT_SUITE_DIR_ENV];
@@ -343,7 +357,7 @@ async function withIsolatedAgentDir<T>(
 		} else {
 			process.env[SUBAGENT_AGENT_ID_ENV] = previousSubagentAgentId;
 		}
-		await rm(agentDir, { recursive: true, force: true });
+		remove();
 	}
 }
 
@@ -494,6 +508,7 @@ function createCommandContext(
 	return {
 		cwd,
 		isIdle: () => true,
+		isProjectTrusted: () => false,
 		model: models[0],
 		sessionManager: {
 			getSessionId: () => sessionFile ?? cwd,
@@ -781,7 +796,318 @@ async function importFreshMainAgentSelection(): Promise<MainAgentSelectionFactor
 	return module.default;
 }
 
+/** Creates a native namespace whose catalog registration the test controls. */
+async function createNativeSelectionFixture(agentDir: string, cli = false) {
+	const model = createModel("selection-test", "native");
+	const names = ["read", "bash", "mcp__other__search"];
+	const ready = createDeferred<void>();
+	const observing = createDeferred<void>();
+	let connecting = true;
+	let waitStarted = false;
+	await writeAgent(agentDir, {
+		id: "native",
+		description: "Uses native MCP",
+		body: "Native agent",
+		model: { id: "selection-test/native", thinking: "xhigh" },
+		tools: ["read", "mcp__docs__*"],
+	});
+	const pi = createExtensionApiFake({
+		allTools: names,
+		pendingNamespaces: () => {
+			waitStarted = true;
+			observing.resolve();
+			return connecting
+				? [{ namespace: { name: "mcp__docs" }, ready: ready.promise }]
+				: [];
+		},
+		flagValues: cli ? new Map([["agent", "native"]]) : new Map(),
+	});
+	const ctx = createCommandContext(agentDir, undefined, [model]);
+	mainAgentSelection(pi);
+	return {
+		pi,
+		ctx,
+		observing: observing.promise,
+		get waitStarted() {
+			return waitStarted;
+		},
+		composition: getAgentRuntimeComposition(pi),
+		settle(matched: boolean) {
+			if (matched) {
+				names.push("mcp__docs__search");
+			}
+			connecting = false;
+			ready.resolve();
+		},
+	};
+}
+
 describe("main-agent-selection", () => {
+	// Both CLI and disk restoration hold first input and deny tools until resources discovery runs.
+	test.each([
+		"flag",
+		"persisted",
+	])("stages %s native selection at startup", async (source) => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const fixture = await createNativeSelectionFixture(
+				agentDir,
+				source === "flag",
+			);
+			const { pi, ctx, composition, settle, observing } = fixture;
+			if (source === "persisted") {
+				await writeSuiteSelectedAgentState(agentDir, agentDir, {
+					cwd: agentDir,
+					activeAgentId: "native",
+				});
+			}
+
+			// Act
+			await getHandler(pi, "session_start")({ reason: "startup" }, ctx);
+			const decision = composition.getPendingStartupDecision();
+			expect(decision).toBeDefined();
+			expect(fixture.waitStarted).toBe(false);
+			expect(pi.getActiveTools()).toEqual([]);
+			expect(pi.setModelCalls).toEqual([]);
+			let inputContinued = false;
+			const input = Promise.resolve(getHandler(pi, "input")({}, ctx)).then(
+				(result) => {
+					inputContinued = true;
+					return result;
+				},
+			);
+			await Promise.resolve();
+			expect(inputContinued).toBe(false);
+			const discovery = getHandler(pi, "resources_discover")({}, ctx);
+			await observing;
+			settle(true);
+			await discovery;
+
+			// Assert
+			expect(await decision).toEqual({ status: "ready" });
+			expect(await input).toEqual({ action: "continue" });
+			expect(composition.getSelectedAgentContribution()).toMatchObject({
+				tools: ["read", "mcp__docs__search"],
+				toolPatterns: ["read", "mcp__docs__*"],
+			});
+			expect(composition.isToolAllowed("mcp__other__search")).toBe(false);
+			expect(pi.setModelCalls.map((model) => model.id)).toEqual(["native"]);
+			expect(pi.thinkingCalls).toEqual(["xhigh"]);
+		});
+	});
+
+	// Failed or timed-out discovery restores baseline without applying agent settings.
+	test.each([
+		"unmatched",
+		"timeout",
+	])("falls back after %s native startup", async (failure) => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const { pi, ctx, composition, settle, observing } =
+				await createNativeSelectionFixture(agentDir, true);
+			await getHandler(pi, "session_start")({ reason: "startup" }, ctx);
+			const decision = composition.getPendingStartupDecision();
+			expect(decision).toBeDefined();
+
+			// Act
+			jest.useFakeTimers();
+			try {
+				const discovery = getHandler(pi, "resources_discover")({}, ctx);
+				await observing;
+				if (failure === "timeout") {
+					jest.advanceTimersByTime(DEFAULT_NATIVE_MCP_READINESS_TIMEOUT_MS);
+				} else {
+					settle(false);
+				}
+				await discovery;
+			} finally {
+				jest.useRealTimers();
+			}
+
+			// Assert
+			expect(await decision).toEqual({ status: "fallback" });
+			expect(pi.setModelCalls).toEqual([]);
+			expect(pi.thinkingCalls).toEqual([]);
+			expect(composition.getSelectedAgentContribution()).toBeUndefined();
+			expect(composition.isToolAllowed("mcp__other__search")).toBe(true);
+			const issue =
+				failure === "timeout"
+					? "timed out waiting for native MCP tools matching mcp__docs__*"
+					: "tool pattern mcp__docs__* did not match any available tool";
+			expect(ctx.notifications).toEqual([
+				{
+					type: "warning",
+					message: `[main-agent-selection] agent native (${join(agentDir, "agents", "native.md")}): ${issue}`,
+				},
+			]);
+		});
+	});
+
+	// Each lifecycle or selection replacement aborts a hung startup wait and releases pending policy.
+	test.each([
+		"shutdown",
+		"reload",
+		"clear",
+	])("cancels native startup on %s", async (replacement) => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const { pi, ctx, composition, observing } =
+				await createNativeSelectionFixture(agentDir, true);
+			await getHandler(pi, "session_start")({ reason: "startup" }, ctx);
+			const decision = composition.getPendingStartupDecision();
+			expect(decision).toBeDefined();
+			const discovery = getHandler(pi, "resources_discover")({}, ctx);
+			await observing;
+
+			// Act
+			switch (replacement) {
+				case "shutdown":
+					await getHandler(pi, "session_shutdown")({ reason: "quit" }, ctx);
+					break;
+				case "reload":
+					pi.flagValues.set("agent", "none");
+					await getHandler(pi, "session_start")({ reason: "reload" }, ctx);
+					expect(composition.getPendingStartupDecision()).toBeUndefined();
+					break;
+				case "clear":
+					await getCommand(pi, "agent").handler("none", ctx);
+					break;
+			}
+			await discovery;
+
+			// Assert
+			expect(await decision).toEqual({ status: "cancelled" });
+			expect(composition.isToolAllowed("read")).toBe(true);
+			expect(pi.setModelCalls).toEqual([]);
+			expect(ctx.notifications).toEqual([]);
+		});
+	});
+
+	// A later explicit command supersedes a live native selection without any stale model or state write.
+	test.each([
+		"other",
+		"none",
+	])("supersedes interactive native wait with /agent %s", async (replacement) => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const { pi, ctx, composition, settle, observing } =
+				await createNativeSelectionFixture(agentDir);
+			await writeAgent(agentDir, {
+				id: "other",
+				description: "Open agent",
+				body: "Open agent",
+			});
+			const command = getCommand(pi, "agent");
+			const first = command.handler("native", ctx);
+			await Promise.race([observing, first]);
+			expect(ctx.notifications).toEqual([]);
+
+			// Act
+			await command.handler(replacement, ctx);
+			await first;
+			settle(true);
+
+			// Assert
+			expect(pi.setModelCalls).toEqual([]);
+			expect(pi.thinkingCalls).toEqual([]);
+			expect(ctx.notifications).toEqual([]);
+			expect(composition.isToolAllowed("mcp__other__search")).toBe(true);
+			expect(await readOnlyStateFile(agentDir)).toEqual({
+				cwd: agentDir,
+				activeAgentId: replacement === "none" ? null : replacement,
+			});
+		});
+	});
+
+	// Discovery completed during a run must defer committing until the next idle input.
+	test("queues native selection when a run starts during discovery and clears it with none", async () => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const { pi, ctx, composition, settle, observing } =
+				await createNativeSelectionFixture(agentDir);
+			await getHandler(pi, "session_start")({ reason: "startup" }, ctx);
+			let idle = true;
+			const context = { ...ctx, isIdle: () => idle };
+			const command = getCommand(pi, "agent");
+			const selection = command.handler("native", context);
+			await Promise.race([observing, selection]);
+			expect(ctx.notifications).toEqual([]);
+
+			// Act
+			idle = false;
+			settle(true);
+			await selection;
+			expect(pi.setModelCalls).toEqual([]);
+			expect(composition.isToolAllowed("mcp__other__search")).toBe(true);
+			idle = true;
+			await getHandler(pi, "input")({}, context);
+
+			// Assert
+			expect(pi.setModelCalls.map((model) => model.id)).toEqual(["native"]);
+			expect(composition.isToolAllowed("mcp__other__search")).toBe(false);
+			await command.handler("none", context);
+			expect(composition.isToolAllowed("mcp__other__search")).toBe(true);
+		});
+	});
+
+	// An entered model setter finishes before the next commit; its stale continuation is ignored.
+	test("serializes a superseding clear behind an in-flight model setter", async () => {
+		await withIsolatedAgentDir(async (agentDir) => {
+			// Arrange
+			const model = createModel("selection-test", "selected");
+			await writeAgent(agentDir, {
+				id: "selected",
+				description: "Selected agent",
+				body: "Selected agent",
+				model: { id: "selection-test/selected", thinking: "xhigh" },
+			});
+			const entered = createDeferred<void>();
+			const modelResult = createDeferred<boolean>();
+			const pi = createExtensionApiFake({
+				modelStarted: () => entered.resolve(),
+				setModelResult: modelResult.promise,
+			});
+			const idleCheck = createDeferred<void>();
+			const ctx = createCommandContext(agentDir, undefined, [model]);
+			mainAgentSelection(pi);
+			const command = getCommand(pi, "agent");
+			const first = command.handler("selected", ctx);
+			await entered.promise;
+
+			// Act
+			const composition = getAgentRuntimeComposition(pi);
+			composition.setSelectedAgentContribution({
+				prompt: "previous",
+				agent: { id: "previous" },
+			});
+			const second = command.handler("none", {
+				...ctx,
+				isIdle: () => {
+					idleCheck.resolve();
+					return true;
+				},
+			});
+			await idleCheck.promise;
+			try {
+				expect(composition.getSelectedAgentContribution()?.agent?.id).toBe(
+					"previous",
+				);
+			} finally {
+				modelResult.resolve(true);
+				await Promise.all([first, second]);
+			}
+
+			// Assert
+			expect(pi.thinkingCalls).toEqual([]);
+			expect(
+				getAgentRuntimeComposition(pi).getSelectedAgentContribution(),
+			).toBeUndefined();
+			expect(await readOnlyStateFile(agentDir)).toEqual({
+				cwd: agentDir,
+				activeAgentId: null,
+			});
+		});
+	});
 	test("waits for selected-agent restoration before continuing the first input", async () => {
 		await withIsolatedAgentDir(async (agentDir) => {
 			const cwd = "/tmp/project";
@@ -2174,7 +2500,7 @@ describe("main-agent-selection", () => {
 				id: "coder",
 				description: "Codes",
 				body: "Coder system prompt",
-				tools: ["read", "team_*"],
+				tools: ["read", "mcp__*", "team_*"],
 			});
 			const pi = createExtensionApiFake({ allTools: ["read", "bash"] });
 			const ctx = createCommandContext("/tmp/project");
@@ -2189,8 +2515,7 @@ describe("main-agent-selection", () => {
 			});
 			expect(ctx.notifications).toEqual([
 				{
-					message:
-						"[main-agent-selection] tool pattern team_* did not match any available tool",
+					message: `[main-agent-selection] agent coder (${join(agentDir, "agents", "coder.md")}): tool pattern team_* did not match any available tool`,
 					type: "warning",
 				},
 			]);
