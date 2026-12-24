@@ -17,12 +17,9 @@ export function getReadToolCallPath(args: unknown): string | undefined {
 	return typeof filePath === "string" ? filePath : undefined;
 }
 
-/** Resolves read input paths using pi's cwd, tilde, and @-prefix semantics. */
+/** Resolves read input paths using pi's cwd and tilde semantics while preserving literal leading @. */
 export function resolveReadInputPath(inputPath: string, cwd: string): string {
-	const withoutAtPrefix = inputPath.startsWith("@")
-		? inputPath.slice(1)
-		: inputPath;
-	const expandedPath = expandHomePath(withoutAtPrefix);
+	const expandedPath = expandHomePath(inputPath);
 	return isAbsolute(expandedPath)
 		? resolve(expandedPath)
 		: resolve(cwd, expandedPath);

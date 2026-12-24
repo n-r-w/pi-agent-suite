@@ -710,7 +710,7 @@ class AgentRuntimeCompositionImpl implements AgentRuntimeComposition {
 			if (
 				message.content.length === 1 &&
 				content?.type === "text" &&
-				content.text === `Tool ${message.toolName} not found` &&
+				isInactiveToolLookupError(message.toolName, content.text) &&
 				!this.isToolAllowed(message.toolName) &&
 				this.pi.getAllTools().some(({ name }) => name === message.toolName)
 			) {
@@ -831,6 +831,32 @@ function isSearchableExposure(exposure: ToolInfo["exposure"]): boolean {
 /** Shared denial reported for both blocked execution and inactive tool lookups. */
 function toolPolicyDenial(toolName: string): string {
 	return `tool ${toolName} is not allowed by the active agent tool policy`;
+}
+
+/** First-character and continuation patterns matching Pi's codemode identifier normalization. */
+const CODEMODE_IDENTIFIER_START = /^[A-Za-z_$]$/;
+const CODEMODE_IDENTIFIER_PART = /^[A-Za-z0-9_$]$/;
+
+/** Matches Pi's codemode script identifier normalization for a registered tool name. */
+function toCodemodeIdentifier(name: string): string {
+	let identifier = "";
+	for (const char of name) {
+		const valid =
+			identifier === ""
+				? CODEMODE_IDENTIFIER_START.test(char)
+				: CODEMODE_IDENTIFIER_PART.test(char);
+		identifier += valid ? char : "_";
+	}
+	return identifier === "" ? "_" : identifier;
+}
+
+/** Recognizes Pi's pre-execution error texts for an inactive tool lookup. */
+function isInactiveToolLookupError(toolName: string, text: string): boolean {
+	return (
+		text === `Tool ${toolName} not found` ||
+		text ===
+			`Tool ${toolName} is not available as a direct tool call: call it from a codemode script, as \`await tools.${toCodemodeIdentifier(toolName)}(args)\``
+	);
 }
 
 /** Resolves static and dynamic prompt contributions at agent-start time. */

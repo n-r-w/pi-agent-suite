@@ -4169,7 +4169,7 @@ describe("context-projection", () => {
 	});
 
 	test("classifies loaded skill read paths across supported path forms", async () => {
-		// Purpose: skill-owned read protection must match pi read path resolution for absolute, relative, home, and @ forms.
+		// Purpose: skill-owned read protection must match pi read path resolution for absolute, relative, home, and literal @ forms.
 		// Input and expected output: inside or equal skill paths stay unprojected; a sibling-boundary path remains projectable.
 		// Edge case: single-file skills protect their containing baseDir, and sibling prefixes must not match by string prefix alone.
 		// Dependencies: each case uses isolated config, in-memory context, and before_agent_start skill-root discovery.
@@ -4191,10 +4191,16 @@ describe("context-projection", () => {
 					shouldProject: false,
 				},
 				{
-					name: "at-prefixed absolute descendant path",
-					skillRoot: join(agentDir, "skills", "at-prefixed"),
-					readPath: `@${join(agentDir, "skills", "at-prefixed", "assets", "template.md")}`,
+					name: "literal @-prefixed relative descendant path",
+					skillRoot: join(agentDir, "@skills", "literal"),
+					readPath: "@skills/literal/assets/template.md",
 					shouldProject: false,
+				},
+				{
+					name: "literal @-prefixed path does not match unprefixed sibling root",
+					skillRoot: join(agentDir, "skills", "literal"),
+					readPath: "@skills/literal/assets/template.md",
+					shouldProject: true,
 				},
 				{
 					name: "home descendant path",
@@ -4247,6 +4253,7 @@ describe("context-projection", () => {
 			];
 
 			for (const testCase of cases) {
+				// Arrange
 				const { beforeAgentStartHandler, contextHandler } =
 					installContextProjectionTestHarness();
 				const toolResult = toolResultMessage(
@@ -4269,6 +4276,7 @@ describe("context-projection", () => {
 					agentDir,
 				);
 
+				// Act
 				await beforeAgentStartHandler(
 					{
 						type: "before_agent_start",
@@ -4300,6 +4308,7 @@ describe("context-projection", () => {
 					context.ctx,
 				)) as { readonly messages?: AgentMessage[] } | undefined;
 
+				// Assert
 				if (testCase.shouldProject) {
 					expect(result?.messages?.[2]).toEqual({
 						...toolResult,

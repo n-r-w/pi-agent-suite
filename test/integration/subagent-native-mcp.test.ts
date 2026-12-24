@@ -897,3 +897,64 @@ test("projects legacy embedded discovery on resume", async () => {
 		await fixture.close();
 	}
 }, 10_000);
+
+/** direct calls to inactive disallowed codemode/deferred native MCP tools receive policy denials rather than script guidance. */
+test.each([
+	"codemode",
+	"deferred",
+] as const)("standalone print rewrites codemode direct-call guidance for disallowed %s native MCP tools", async (exposure) => {
+	// Arrange: allowing one tool on docs ensures the server and its resources finish registering before Turn 1.
+	const fixture = createPolicyFixture({
+		servers: {
+			docs: { exposure },
+		},
+		plans: {
+			probe: [
+				call("mcp__docs__read_page"),
+				call("list_mcp_resources"),
+				call("mcp__docs__search"),
+				call("codemode", { code: "await tools.mcp__docs__search({});" }),
+			],
+		},
+	});
+	try {
+		fixture.define("researcher", ["read", "codemode", "mcp__docs__search"]);
+		// Act
+		const result = await fixture.print([
+			"--no-session",
+			"--subagent",
+			"researcher",
+		]);
+		// Assert
+		expect(result.status, result.stderr).toBe(0);
+		const request = fixture.requests().at(-1);
+		expect(request).toBeDefined();
+		if (!request) {
+			throw new Error("Missing standalone model request");
+		}
+		for (const [index, toolName] of [
+			[0, "mcp__docs__read_page"],
+			[1, "list_mcp_resources"],
+		] as const) {
+			expect(request.results[index]).toMatchObject({
+				name: toolName,
+				error: true,
+			});
+			expect(request.results[index]?.text).toBe(
+				`tool ${toolName} is not allowed by the active agent tool policy`,
+			);
+		}
+		expect(request.results[2]).toMatchObject({
+			name: "mcp__docs__search",
+			error: true,
+		});
+		expect(request.results[2]?.text).not.toContain(
+			"not allowed by the active agent tool policy",
+		);
+		expect(request.results[2]?.text).toContain("codemode");
+		expect(request.results[3]?.error).toBe(false);
+		expect(fixture.invocations()).toEqual(["docs:call:search"]);
+	} finally {
+		await fixture.close();
+	}
+}, 10_000);

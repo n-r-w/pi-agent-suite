@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.25.1] - 2026-12-24
+
+### Changed
+
+- Require Pi 1.11.0. Update Pi before installing this version.
+
+### Fixed
+
+- Native Pi MCP allowlist enforcement now rewrites Pi 1.11.0's `codemode` direct-call guidance for disallowed `codemode` and `deferred` tools into the explicit policy-denial message instead of instructing the model to invoke them through a `codemode` script.
+- Skill path tracking in `context-projection` and `skill-restoration` now preserves a literal leading `@`, matching Pi 1.11.0's `read` tool path resolution.
+
 ## [2.25.0] - 2026-12-22
 
 ### Changed

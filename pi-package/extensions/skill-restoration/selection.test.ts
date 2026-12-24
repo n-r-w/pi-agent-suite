@@ -101,7 +101,9 @@ describe("skill candidate selection", () => {
 			}),
 		).toEqual(["/skills/a/replacement"]);
 	});
+	// Candidate selection applies effective reads, command locations, root ownership, suffix exclusion, and recency.
 	test("uses effective successful loads, commands, ownership, suffix exclusion and recency", () => {
+		// Arrange
 		const session = SessionManager.inMemory("/project");
 		const old = session.appendMessage(
 			createAssistant([{ id: "old", path: "/skills/a/old.md" }]),
@@ -113,7 +115,7 @@ describe("skill candidate selection", () => {
 					type: "toolCall",
 					id: "old",
 					name: "read",
-					arguments: { file_path: "@/skills/a/replaced.md" },
+					arguments: { file_path: "/skills/a/replaced.md" },
 				},
 			],
 		});
@@ -142,6 +144,7 @@ describe("skill candidate selection", () => {
 			createAssistant([{ id: "kept", path: "/skills/a/replaced.md" }]),
 		);
 		session.appendMessage(createReadResult("kept"));
+		// Act
 		const paths = collectSkillCandidates({
 			branch: session.getBranch(),
 			firstKeptEntryId: kept,
@@ -152,6 +155,8 @@ describe("skill candidate selection", () => {
 				"/skills/a/absent.md",
 			]),
 		});
+
+		// Assert
 		expect(paths).toEqual([
 			"/skills/a/SKILL.md",
 			"/skills/a/assets/..notes.md",
@@ -179,5 +184,35 @@ describe("skill candidate selection", () => {
 				]),
 			}),
 		).toEqual(["/skills/a/third", "/skills/a/first", "/skills/a/second"]);
+	});
+
+	// Leading @ is preserved literally so @-prefixed skill directories stay distinct from unprefixed siblings.
+	test("preserves literal leading @ when matching skill roots", () => {
+		// Arrange
+		const session = SessionManager.inMemory("/project");
+		session.appendMessage(
+			createAssistant([{ id: "at-read", path: "@skills/a/SKILL.md" }]),
+		);
+		session.appendMessage(createReadResult("at-read"));
+
+		// Act
+		const literalMatch = collectSkillCandidates({
+			branch: session.getBranch(),
+			firstKeptEntryId: null,
+			roots: ["/project/@skills/a"],
+			cwd: "/project",
+			previous: undefined,
+		});
+		const unprefixedRootMatch = collectSkillCandidates({
+			branch: session.getBranch(),
+			firstKeptEntryId: null,
+			roots: ["/project/skills/a"],
+			cwd: "/project",
+			previous: undefined,
+		});
+
+		// Assert
+		expect(literalMatch).toEqual(["/project/@skills/a/SKILL.md"]);
+		expect(unprefixedRootMatch).toEqual([]);
 	});
 });

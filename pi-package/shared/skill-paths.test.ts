@@ -16,10 +16,19 @@ test("extracts supported read arguments and rejects missing paths", () => {
 	}
 });
 
-test("resolves @ prefixes and home-directory shorthand", () => {
+// Preserves literal leading @ while resolving relative paths and home-directory shorthand.
+test("preserves literal leading @ and resolves home-directory shorthand", () => {
+	// Arrange
 	const cwd = resolve("test/fixtures");
-	expect(resolveReadInputPath("@notes.md", cwd)).toBe(resolve(cwd, "notes.md"));
+
+	// Act and assert
+	expect(resolveReadInputPath("@notes.md", cwd)).toBe(
+		resolve(cwd, "@notes.md"),
+	);
 	expect(resolveReadInputPath("@~/notes.md", cwd)).toBe(
+		resolve(cwd, "@~/notes.md"),
+	);
+	expect(resolveReadInputPath("~/notes.md", cwd)).toBe(
 		resolve(homedir(), "notes.md"),
 	);
 	expect(resolveReadInputPath("~", cwd)).toBe(resolve(homedir()));

@@ -462,6 +462,115 @@ describe("agent runtime composition", () => {
 		expect(result).toBeUndefined();
 	});
 
+	// Direct-call codemode guidance for disallowed native MCP tools becomes a policy denial while allowed, unknown, and unrelated errors pass through.
+	test("rewrites Pi codemode direct-call guidance for disallowed native MCP tools", async () => {
+		// Arrange
+		const allowed = "mcp__team__docs__search";
+		const blocked = "mcp__team__secret__dump";
+		const hyphenated = "mcp__team__secret__read-item";
+		const resource = "list_mcp_resources";
+		const pi = createPi(
+			["read", "codemode"],
+			[
+				"read",
+				"codemode",
+				{ name: allowed, exposure: "codemode" },
+				{ name: blocked, exposure: "codemode" },
+				{ name: hyphenated, exposure: "deferred" },
+				{ name: resource, exposure: "deferred" },
+			],
+		);
+		const runtime = getAgentRuntimeComposition(pi);
+		runtime.setSelectedAgentContribution({
+			prompt: "",
+			tools: ["read", "codemode"],
+			toolPatterns: ["read", "codemode", "mcp__team__docs__*"],
+		});
+		const onMessageEnd = pi.handlers.find(({ name }) => name === "message_end");
+		if (!onMessageEnd) {
+			throw new Error("message_end handler was not registered");
+		}
+		const toolError = (toolName: string, text: string) => ({
+			message: {
+				role: "toolResult",
+				toolName,
+				isError: true,
+				content: [{ type: "text", text }],
+			},
+		});
+		const codemodeHint = (toolName: string, identifier = toolName) =>
+			`Tool ${toolName} is not available as a direct tool call: call it from a codemode script, as \`await tools.${identifier}(args)\``;
+
+		// Act
+		const blockedResult = await onMessageEnd.run(
+			toolError(blocked, codemodeHint(blocked)),
+			{},
+		);
+		const hyphenatedResult = await onMessageEnd.run(
+			toolError(
+				hyphenated,
+				codemodeHint(hyphenated, "mcp__team__secret__read_item"),
+			),
+			{},
+		);
+		const resourceResult = await onMessageEnd.run(
+			toolError(resource, codemodeHint(resource)),
+			{},
+		);
+		const allowedResult = await onMessageEnd.run(
+			toolError(allowed, codemodeHint(allowed)),
+			{},
+		);
+		const unknownResult = await onMessageEnd.run(
+			toolError("mcp__unknown__dump", codemodeHint("mcp__unknown__dump")),
+			{},
+		);
+		const mismatchedResult = await onMessageEnd.run(
+			toolError(blocked, codemodeHint(allowed)),
+			{},
+		);
+		const unrelatedResult = await onMessageEnd.run(
+			toolError(blocked, "Server failed inside codemode script"),
+			{},
+		);
+
+		// Assert
+		expect(blockedResult).toMatchObject({
+			message: {
+				content: [
+					{
+						type: "text",
+						text: `tool ${blocked} is not allowed by the active agent tool policy`,
+					},
+				],
+			},
+		});
+		expect(hyphenatedResult).toMatchObject({
+			message: {
+				content: [
+					{
+						type: "text",
+						text: `tool ${hyphenated} is not allowed by the active agent tool policy`,
+					},
+				],
+			},
+		});
+		expect(resourceResult).toMatchObject({
+			message: {
+				content: [
+					{
+						type: "text",
+						text: `tool ${resource} is not allowed by the active agent tool policy`,
+					},
+				],
+			},
+		});
+		expect(allowedResult).toBeUndefined();
+		expect(unknownResult).toBeUndefined();
+		expect(mismatchedResult).toBeUndefined();
+		expect(unrelatedResult).toBeUndefined();
+	});
+
 	// The live prompt view witnesses namespaces using registered metadata, not tool-name prefixes.
 	test("projects only namespaces with usable tools matching the live policy", () => {
 		// Arrange

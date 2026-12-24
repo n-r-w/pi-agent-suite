@@ -134,7 +134,7 @@ An agent definition can allow any subset of the four tools by name. At or beyond
 
 ### Native Pi MCP tool policy and readiness
 
-When an agent definition sets an explicit `tools` allowlist on Pi 1.10.0, both `subagent_start` and `--subagent` enforce it across native Pi MCP server tools (`mcp__*`) and MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`):
+When an agent definition sets an explicit `tools` allowlist on Pi 1.11.0, both `subagent_start` and `--subagent` enforce it across native Pi MCP server tools (`mcp__*`) and MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`):
 
 - **Bounded readiness waiting**: When `tools` references `mcp__*` or an MCP resource tool, startup waits up to 10 seconds after `session_start` (during `resources_discover`, once `builtin:mcp` has started) for matching native MCP tools to become available. For `subagent_start` workers using native MCP, the parent startup watchdog is 20 seconds (non-MCP launches keep the 10-second watchdog). When `tools` omits native MCP patterns or is omitted altogether, no MCP readiness wait is performed.
 - **Strict fail-hard validation**: Full wildcard `*`, unmatched patterns (including typos), disabled/unconfigured/failed/hidden/timed-out servers, and `subagents.extensions.mode: "none"` (when `builtin:mcp` is not loaded) all fail immediately or after the bounded deadline without starting a degraded agent.

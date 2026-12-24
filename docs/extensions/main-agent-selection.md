@@ -107,7 +107,7 @@ Selecting an agent does not append workflow availability to session history. See
 
 ### Native Pi MCP tool policy and readiness
 
-When a main agent definition declares an explicit `tools` allowlist on Pi 1.10.0, `main-agent-selection` enforces it across native Pi MCP server tools (`mcp__*`) and MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`):
+When a main agent definition declares an explicit `tools` allowlist on Pi 1.11.0, `main-agent-selection` enforces it across native Pi MCP server tools (`mcp__*`) and MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`):
 
 - **Bounded readiness waiting**: During startup (`--agent`, persisted restoration, `new`/`fork`/`resume`) and interactive `/agent <id>` switches, if `tools` references `mcp__*` or an MCP resource tool, selection waits up to 10 seconds for matching native MCP tools to become available. Startup waits run after `session_start` (during `resources_discover`, once `builtin:mcp` has started). Non-MCP or omitted `tools` incur zero MCP wait.
 - **Pending state, rapid switches, and workflow precedence**: While a startup wait is active, a fail-closed restriction stays in place and the startup decision blocks `workflow` startup model/tool synchronization until selection resolves (skipping workflow sync on fatal outcomes, or proceeding on ready/fallback). Rapid interactive `/agent` switches cancel superseded preparation and serialize commits so an earlier switch cannot overwrite or persist over a newer one.
