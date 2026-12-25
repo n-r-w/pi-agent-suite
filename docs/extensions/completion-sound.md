@@ -6,6 +6,8 @@
 
 ## Behavior
 
+In RPC mode, success is checked at `agent_settled`, not after a provisional response that may still be followed by background results.
+
 - Missing `config.json` enables the extension with the platform default command when one exists.
 - The extension does not play a sound for child agent runs.
 - The extension does not play a sound when the agent run ends with `error` or `aborted`.

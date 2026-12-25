@@ -30,7 +30,6 @@ Only explicit model bash calls in RPC. This supersedes [FRQ-05](../background-to
 - [X] FRQ.04: The agent decides how to launch independent processes. Do not infer this intent from command names or elapsed time.
 - [ ] FRQ.05 (Decided under delegated authority): Honor bash availability and global and per-tool enablement in every RPC process loading the extension. Keep normal bash synchronous, retain native timeout behavior and do not offer timed detachment.
 - [ ] FRQ.06 (Decided under delegated authority): Correlate each successful, failed or timed-out result with its handle once, including commands launched while processing earlier results. An unrecovered model error remains a failure, not a reason to start a new model attempt for a command.
-
 - [ ] FRQ.07 (Decided under delegated authority): Treat any aborted Pi run as cancellation, including an interruption followed by a separate recovery prompt. Pending results cannot cross settlement. Root completion notifications must not announce provisional success.
 
 ### Non-Functional Requirements
@@ -48,7 +47,6 @@ FRQ.01 addresses PRB.01. FRQ.02, FRQ.03 and FRQ.06 address PRB.02 and protect th
 - SCN.03: Cancel while the agent is busy or waiting for the last check. Unfinished shells stop, undelivered results do not trigger inference, and the next prompt receives no pending delivery (FRQ.03).
 - SCN.04: A managed command remains managed until exit, explicit timeout or cancellation, even if its name suggests a server. A timeout is a failed result. A terminal model failure does not trigger a callback retry (FRQ.04, FRQ.06).
 - SCN.05: Disabled or excluded bash cannot opt into background execution. Ordinary RPC, print and JSON calls remain synchronous. Terminal controls and callback wakeups are unchanged (FRQ.05, NRQ.01).
-
 - SCN.06: If a provisional answer precedes a final one, eligible notification consumers announce only final success. After abort or final failure they remain silent, including when a later recovery starts another run (FRQ.07).
 
 ## Open Questions

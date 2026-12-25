@@ -3277,6 +3277,7 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 	test.each(["print", "rpc"] as const)(
 		"F2.T2.4 subagent_wait in %s mode waits for feedback before settlement and rejects wait_seconds",
 		async (uiMode) => {
+			// Arrange: only RPC bash can detach; child waits must still block settlement.
 			let startedSessionId = 1;
 			let syncWaitIssuedResolve!: () => void;
 			const syncWaitIssued = new Promise<void>((resolve) => {
@@ -3351,7 +3352,9 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 							readonly properties?: Record<string, unknown>;
 						}
 					)?.properties;
-					expect(bashProps?.["background"]).toBeUndefined();
+					expect(bashProps?.["background"] !== undefined).toBe(
+						uiMode === "rpc",
+					);
 					expect(bashProps?.["wait_seconds"]).toBeUndefined();
 					expect(waitProps?.["background"]).toBeUndefined();
 					expect(waitProps?.["wait_seconds"]).toBeUndefined();
@@ -3360,6 +3363,7 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 						gateKey: "sub-detach-alive",
 						replyText: "alive-after-print-sync-wait",
 					});
+					// Act: request a timed detach, then a synchronous wait on the same child.
 					const runPromise = harness.promptWithTimeout(
 						"start+wait",
 						FAST_FAIL_TIMEOUT_MS,
@@ -3373,7 +3377,7 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 						startEnd?.result,
 					);
 					await syncWaitIssued;
-					// Wait past the configured detach threshold while the child remains gated.
+					// Assert: settlement stays blocked past the detach threshold until feedback arrives.
 					await Bun.sleep(120);
 					expect(countSettled(harness)).toBe(0);
 					const rejectedWait = findToolEndEvents(harness, "subagent_wait")[0];

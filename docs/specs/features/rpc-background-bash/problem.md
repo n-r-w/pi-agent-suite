@@ -20,7 +20,7 @@ RPC orchestrators, subagents and their callers.
 
 ## Evidence
 
-The [prior settlement contract](../../issues/rpc-background-settlement/prd.md) keeps package tools synchronous. The Pi [RPC lifecycle](https://pi.dev/docs/rpc) distinguishes low-level completion from settlement.
+The [prior settlement contract](../../issues/rpc-background-settlement/prd.md) keeps package tools synchronous. Pi 1.11.0's RPC lifecycle (`docs/rpc.md` in Pi) distinguishes low-level completion from settlement.
 
 ## Impact
 
