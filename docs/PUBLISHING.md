@@ -55,7 +55,7 @@ Restart running Pi processes after updating the global installation.
 
 ## Package changelog
 
-Maintain `## [Unreleased]` in `pi-package/CHANGELOG.md` as part of each task. Follow the [changelog rules in `AGENTS.md`](../AGENTS.md#changelog) to summarize the changes since the last published package version, including meaningful internal changes.
+Create `## [Unreleased]` in `pi-package/CHANGELOG.md` with the first entry after a release. Add subsequent entries to the same section. Follow the [changelog rules in `AGENTS.md`](../AGENTS.md#changelog) to summarize the changes since the last published package version, including meaningful internal changes.
 
 Pi reads `CHANGELOG.md` from the installed package root. The package manifest includes it in `files`, so npm publishes it. Pi records the installed version on first discovery and shows newer version sections under "Extension Updates" on a later fresh interactive launch. Resumed sessions skip these notices. Users can condense them with Pi's `collapseChangelog` setting.
 
@@ -63,7 +63,7 @@ GitHub Release notes remain an additional channel. The release commands do not c
 
 ## Release flow
 
-Before running a release command, move the entries from `## [Unreleased]` to a heading with the target version and release date. For example, with package version `2.21.0`, `make release-patch` requires `## [2.21.1] - 2026-11-02` and a nonempty description for a release on `2026-11-02`. Leave an empty `## [Unreleased]` section above it and retain older released sections.
+Before running a release command, replace the `## [Unreleased]` heading with the target version and release date. For example, with package version `2.21.0`, `make release-patch` requires `## [2.21.1] - 2026-11-02` and a nonempty description for a release on `2026-11-02`. Keep the newest release first, with no empty `## [Unreleased]` section above it. Preserve older releases.
 
 Choose the release type:
 

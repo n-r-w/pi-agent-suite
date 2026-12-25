@@ -1,7 +1,5 @@
 # Changelog
 
-## [Unreleased]
-
 ## [2.25.2] - 2026-12-25
 
 ### Changed
