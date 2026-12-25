@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Aligned the TypeBox version used for development with Pi 1.11.0 so the npm publish workflow can type-check background bash. The 2.26.0 release did not reach npm.
+
 ## [2.26.0] - 2026-12-25
 
 ### Added
