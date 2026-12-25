@@ -106,13 +106,18 @@ Create and push the tag:
 make release-tag
 ```
 
-Create a GitHub Release for the pushed tag:
+### GitHub Release notes
+
+Review the release notes against `pi-package/CHANGELOG.md` before publishing. Summarize what changed for users and any required upgrade steps. GitHub's generated notes can miss changes, especially when commits land without a pull request. A **Full Changelog** link alone is not a release description.
+
+`make release-github` publishes generated notes immediately. To publish reviewed notes instead, save them in a Markdown file and run the following command **instead of** that target:
 
 ```bash
-make release-github
+gh release create "v$VERSION" --repo n-r-w/pi-agent-suite --verify-tag \
+  --title "v$VERSION" --notes-file /path/to/release-notes.md
 ```
 
-The target runs `gh release create` for the version in `pi-package/package.json` and generates the release notes. Publishing the GitHub Release starts `.github/workflows/npm-publish.yml`, which publishes the npm package.
+Check the published release page and correct any missing details with `gh release edit`. Publishing the GitHub Release starts `.github/workflows/npm-publish.yml`; verify that it succeeds and that the version is available on npm.
 
 ## Validation commands
 
