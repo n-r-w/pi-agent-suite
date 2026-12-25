@@ -18,12 +18,21 @@ import { Type } from "typebox";
 import type {
 	BackgroundStartInfo,
 	BackgroundTaskOutcome,
+	RunWithBackgroundSupportOptions,
 } from "../../shared/background-tasks/contracts.ts";
 import {
 	extractResultText,
 	runWithBackgroundSupport,
 } from "../../shared/background-tasks/runner.ts";
 import { normalizeTerminalDisplayText } from "../../shared/terminal-display-text.ts";
+
+/** Selects the optional arguments and lifetime advertised by the bash definition. */
+export type BashBackgroundMode = "interactive" | "rpc" | "none";
+
+/** Admits one explicit bash call into the session's managed RPC execution. */
+type LaunchRpcBash = (
+	options: RunWithBackgroundSupportOptions<BashToolDetails | undefined>,
+) => AgentToolResult<BashToolDetails | undefined>;
 
 type BaseBashDefinition = ReturnType<typeof createBashToolDefinition>;
 type BaseBashRenderContext = Parameters<
@@ -39,21 +48,25 @@ export interface BackgroundBashToolOptions {
 	readonly pi: ExtensionAPI;
 	readonly env?: NodeJS.ProcessEnv | undefined;
 	readonly bashOperations?: BashOperations | undefined;
-	readonly advertiseBackground?: boolean | undefined;
+	/** Defaults to the terminal schema until Pi provides the session mode. */
+	readonly backgroundMode?: BashBackgroundMode | undefined;
+	readonly launchRpcBash?: LaunchRpcBash | undefined;
 }
 
 /** Creates the background-capable bash tool definition preserving Pi built-in semantics. */
 export function createBackgroundBashToolDefinition(
 	options: BackgroundBashToolOptions,
 ): ToolDefinition {
-	const advertiseBackground = options.advertiseBackground ?? true;
+	const mode = options.backgroundMode ?? "interactive";
 	const baseDefinition = createBashToolDefinition(process.cwd());
-	const extendedBashSchema = advertiseBackground
-		? buildBashParametersSchema(baseDefinition)
-		: baseDefinition.parameters;
-	const outputSchema = advertiseBackground
-		? buildBashOutputSchema(baseDefinition)
-		: baseDefinition.outputSchema;
+	const extendedBashSchema =
+		mode === "none"
+			? baseDefinition.parameters
+			: buildBashParametersSchema(baseDefinition, mode);
+	const outputSchema =
+		mode === "none"
+			? baseDefinition.outputSchema
+			: buildBashOutputSchema(baseDefinition);
 
 	const definition: ToolDefinition<
 		typeof extendedBashSchema,
@@ -63,9 +76,7 @@ export function createBackgroundBashToolDefinition(
 		name: baseDefinition.name,
 		defaultActive: false,
 		label: baseDefinition.label,
-		description: advertiseBackground
-			? `${baseDefinition.description} Optionally set background=true to run immediately in the background, or wait_seconds to move to the background after waiting that many seconds.`
-			: baseDefinition.description,
+		description: buildBashDescription(baseDefinition.description, mode),
 		...(baseDefinition.promptSnippet === undefined
 			? {}
 			: { promptSnippet: baseDefinition.promptSnippet }),
@@ -107,7 +118,8 @@ export function createBackgroundBashToolDefinition(
 	return definition as unknown as ToolDefinition;
 }
 
-function executeBashCall(input: {
+/** Configures one native shell execution and dispatches it to the appropriate lifetime owner. */
+async function executeBashCall(input: {
 	readonly options: BackgroundBashToolOptions;
 	readonly baseDefinition: ReturnType<typeof createBashToolDefinition>;
 	readonly toolCallId: string;
@@ -123,6 +135,21 @@ function executeBashCall(input: {
 }): Promise<AgentToolResult<BashToolDetails | undefined>> {
 	const { options, baseDefinition, toolCallId, params, signal, onUpdate, ctx } =
 		input;
+	const rpc = ctx.mode === "rpc";
+	const launch =
+		rpc && params.background === true ? options.launchRpcBash : undefined;
+	if (rpc && params.wait_seconds !== undefined) {
+		throw new Error("wait_seconds is not supported in RPC mode");
+	}
+	if (
+		rpc &&
+		params.background === true &&
+		(options.backgroundMode !== "rpc" || !launch)
+	) {
+		throw new Error(
+			"Background execution is not available for bash in this RPC session",
+		);
+	}
 	validateWaitSeconds(params.wait_seconds);
 	const settings =
 		typeof options.pi.getSettings === "function"
@@ -140,7 +167,9 @@ function executeBashCall(input: {
 			: { operations: options.bashOperations }),
 	});
 
-	return runWithBackgroundSupport<BashToolDetails | undefined>({
+	const execution: RunWithBackgroundSupportOptions<
+		BashToolDetails | undefined
+	> = {
 		pi: options.pi,
 		ctx,
 		toolCallId,
@@ -164,7 +193,8 @@ function executeBashCall(input: {
 			),
 		formatBackgroundResult: formatBashBackgroundResult,
 		formatCallbackMessage: formatBashCallbackMessage,
-	});
+	};
+	return launch ? launch(execution) : runWithBackgroundSupport(execution);
 }
 
 function renderBashBackgroundResult(input: {
@@ -190,27 +220,47 @@ function renderBashBackgroundResult(input: {
 	);
 }
 
+/** Explains the available launch modes and where their results arrive. */
+function buildBashDescription(base: string, mode: BashBackgroundMode): string {
+	switch (mode) {
+		case "rpc":
+			return `${base} Set background=true to return a handle immediately while you work on independent tasks. The result arrives before this RPC run settles; use timeout to limit the shell runtime.`;
+		case "interactive":
+			return `${base} Optionally set background=true to run immediately in the background, or wait_seconds to move to the background after waiting that many seconds.`;
+		default:
+			return base;
+	}
+}
+
+/** Extends the native parameters only with the controls available in the selected mode. */
 function buildBashParametersSchema(
-	baseDefinition: ReturnType<typeof createBashToolDefinition>,
+	baseDefinition: BaseBashDefinition,
+	mode: Exclude<BashBackgroundMode, "none">,
 ) {
-	const baseType = baseDefinition.parameters;
 	return Type.Object({
-		...baseType.properties,
+		...baseDefinition.parameters.properties,
 		background: Type.Optional(
 			Type.Boolean({
 				description:
-					"Run the command immediately in the background and return a task handle; the final result arrives later as a callback message.",
+					mode === "rpc"
+						? "Run immediately in the background. Return a handle now and deliver the result in this RPC run before settlement."
+						: "Run the command immediately in the background and return a task handle; the final result arrives later as a callback message.",
 			}),
 		),
-		wait_seconds: Type.Optional(
-			Type.Number({
-				description:
-					"Foreground wait threshold in seconds before moving the command to the background (0 starts in the background immediately).",
-			}),
-		),
+		...(mode === "interactive"
+			? {
+					wait_seconds: Type.Optional(
+						Type.Number({
+							description:
+								"Foreground wait threshold in seconds before moving the command to the background (0 starts in the background immediately).",
+						}),
+					),
+				}
+			: {}),
 	});
 }
 
+/** Allows the immediate task handle alongside the native Bash output fields. */
 function buildBashOutputSchema(
 	baseDefinition: ReturnType<typeof createBashToolDefinition>,
 ) {

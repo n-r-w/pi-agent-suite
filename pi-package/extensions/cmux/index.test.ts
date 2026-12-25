@@ -276,6 +276,33 @@ describe("cmux", () => {
 		});
 	});
 
+	// Plain root RPC waits for settlement, while TUI still notifies at agent_end.
+	test.each([
+		"rpc",
+		"tui",
+	] as const)("sends a single cmux notification at the %s completion boundary", async (mode) => {
+		await withIsolatedAgentDir(async () => {
+			// Arrange
+			const { pi, now } = await registerAndStartRun();
+			const ctx = { mode, hasUI: mode === "tui" };
+			now.current = STARTED_AT + 1_000;
+
+			// Act
+			await getRegisteredHandler(pi, "agent_end")(createAgentEndEvent(), ctx);
+			const beforeSettlement = pi.execCalls.length;
+			await getRegisteredHandler(pi, "agent_settled")(
+				{ type: "agent_settled", aborted: false },
+				ctx,
+			);
+
+			// Assert
+			expect([beforeSettlement, pi.execCalls.length]).toEqual([
+				mode === "rpc" ? 0 : 1,
+				1,
+			]);
+		});
+	});
+
 	test("does not notify when the current process is a child agent process", async () => {
 		// Purpose: child agent completion must not duplicate the top-level cmux indication.
 		// Input and expected output: PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1 suppresses cmux notify.

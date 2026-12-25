@@ -224,10 +224,9 @@ function observe(
 					structuredContent?: { backgrounded?: boolean; task_id?: string };
 				}
 			).structuredContent;
-			expect(event.isError ? event.result : data).toMatchObject({
-				backgrounded: true,
-				task_id: expect.any(String),
-			});
+			expect(event.isError).toBe(false);
+			expect(data?.backgrounded).toBe(true);
+			expect(data?.task_id).toBeString();
 			return data?.task_id ?? "";
 		},
 	};

@@ -199,8 +199,8 @@ export function getActiveAsyncWorkCount(pi: ExtensionAPI): number {
 }
 
 /**
- * Serializes completion notification checks around async config reads so notifications are
- * suppressed whenever async work is running, queued, or settles mid-agent_end.
+ * Defers successful RPC completions to settlement and guards other completions
+ * against asynchronous work that is active, queued, or changes during a config read.
  */
 export async function runCompletionNotificationGate<T>(options: {
 	readonly pi: ExtensionAPI;
@@ -217,9 +217,20 @@ export async function runCompletionNotificationGate<T>(options: {
 		recordAgentEndState(options.pi, options.event, options.ctx);
 		return undefined;
 	}
+	const { ctx } = options;
+	// Pi may continue RPC after agent_end without a task or callback in the interactive queue.
+	if (
+		typeof ctx === "object" &&
+		ctx !== null &&
+		"mode" in ctx &&
+		ctx.mode === "rpc"
+	) {
+		options.onPendingCallbackDefer?.();
+		return undefined;
+	}
 	const outcome = await evaluateCompletionGate(
 		options.pi,
-		options.ctx,
+		ctx,
 		options.readConfig,
 	);
 	if (outcome.pendingCallbackOnly) {
@@ -229,8 +240,8 @@ export async function runCompletionNotificationGate<T>(options: {
 }
 
 /**
- * Re-evaluates a callback-deferred completion notification at agent_settled, when Pi
- * guarantees queued follow-ups were either delivered or cleared (e.g. via Alt+Up dequeue).
+ * Checks deferred notifications at agent_settled, when Pi will not continue the
+ * run and queued follow-ups have been delivered or cleared.
  */
 export async function runSettledCompletionNotificationGate<T>(options: {
 	readonly pi: ExtensionAPI;

@@ -180,8 +180,10 @@ describe("completion-sound async work gating", () => {
 		});
 	});
 
+	// Failed, cancelled, and child completions are ineligible without any active work.
 	test("still skips playback on aborted, error, and child runs when async work count is 0", async () => {
 		await withIsolatedAgentDir(async () => {
+			// Arrange
 			const events = createEventBus();
 			const pi = createExtensionApiFake(events);
 			const playCalls: PlaybackCall[] = [];
@@ -194,10 +196,6 @@ describe("completion-sound async work gating", () => {
 				},
 			});
 
-			const onAgentEnd = getRegisteredHandler(pi, "agent_end");
-			await onAgentEnd(createAgentEndEvent("aborted"), {});
-			await onAgentEnd(createAgentEndEvent("error"), {});
-
 			const childPi = createExtensionApiFake(createEventBus());
 			completionSound(childPi, {
 				env: { [CHILD_AGENT_PROCESS_ENV]: CHILD_AGENT_PROCESS_ENV_VALUE },
@@ -206,12 +204,97 @@ describe("completion-sound async work gating", () => {
 					playCalls.push({ command, args });
 				},
 			});
+			const rpc = { mode: "rpc" };
+
+			// Act
+			const onAgentEnd = getRegisteredHandler(pi, "agent_end");
+			await onAgentEnd(createAgentEndEvent("aborted"), {});
+			await onAgentEnd(createAgentEndEvent("error"), {});
 			await getRegisteredHandler(childPi, "agent_end")(
 				createAgentEndEvent("stop"),
-				{},
+				rpc,
+			);
+			await getRegisteredHandler(childPi, "agent_settled")(
+				{ type: "agent_settled", aborted: false },
+				rpc,
 			);
 
+			// Assert
 			expect(playCalls).toEqual([]);
+		});
+	});
+
+	// A provisional RPC answer is silent regardless of how its continuation ends.
+	test.each([
+		"stop",
+		"error",
+	] as const)("announces an RPC continuation ending in %s only if it settles successfully", async (finalStopReason) => {
+		await withIsolatedAgentDir(async () => {
+			// Arrange
+			const pi = createExtensionApiFake(createEventBus());
+			const playCalls: PlaybackCall[] = [];
+			completionSound(pi, {
+				env: {},
+				platform: "darwin",
+				play(command, args) {
+					playCalls.push({ command, args });
+				},
+			});
+			const ctx = { mode: "rpc" };
+			const start = getRegisteredHandler(pi, "agent_start");
+			const end = getRegisteredHandler(pi, "agent_end");
+			const settle = getRegisteredHandler(pi, "agent_settled");
+
+			// Act
+			await start({ type: "agent_start" }, ctx);
+			await end(createAgentEndEvent(), ctx);
+			const afterProvisional = playCalls.length;
+			await start({ type: "agent_start" }, ctx);
+			await end(createAgentEndEvent(finalStopReason), ctx);
+			const beforeSettlement = playCalls.length;
+			await settle({ type: "agent_settled", aborted: false }, ctx);
+
+			// Assert
+			expect([afterProvisional, beforeSettlement, playCalls.length]).toEqual([
+				0,
+				0,
+				finalStopReason === "stop" ? 1 : 0,
+			]);
+		});
+	});
+
+	// An abort after a successful low-level reply is silent; recovery is a separate run.
+	test("announces only successful recovery settlement after an RPC abort", async () => {
+		await withIsolatedAgentDir(async () => {
+			// Arrange
+			const pi = createExtensionApiFake(createEventBus());
+			const playCalls: PlaybackCall[] = [];
+			completionSound(pi, {
+				env: {},
+				platform: "darwin",
+				play(command, args) {
+					playCalls.push({ command, args });
+				},
+			});
+			const ctx = { mode: "rpc" };
+			const start = getRegisteredHandler(pi, "agent_start");
+			const end = getRegisteredHandler(pi, "agent_end");
+			const settle = getRegisteredHandler(pi, "agent_settled");
+
+			// Act
+			await start({ type: "agent_start" }, ctx);
+			await end(createAgentEndEvent(), ctx);
+			await settle({ type: "agent_settled", aborted: true }, ctx);
+			const afterAbort = playCalls.length;
+			await start({ type: "agent_start" }, ctx);
+			await end(createAgentEndEvent(), ctx);
+			const beforeRecoverySettlement = playCalls.length;
+			await settle({ type: "agent_settled", aborted: false }, ctx);
+
+			// Assert
+			expect([afterAbort, beforeRecoverySettlement, playCalls.length]).toEqual([
+				0, 0, 1,
+			]);
 		});
 	});
 

@@ -5,6 +5,8 @@ import { stripVTControlCharacters } from "node:util";
 import {
 	type AgentEndEvent,
 	type BashOperations,
+	type BoundaryResult,
+	type CustomEntryDraft,
 	createBashToolDefinition,
 	createEventBus,
 	type ExtensionAPI,
@@ -65,6 +67,7 @@ function createFakeExtensionHost(options?: {
 		readonly shellPath?: string;
 	};
 	readonly throwOnGetSettings?: boolean;
+	readonly nativeBash?: boolean;
 	readonly onSelect?: (
 		title: string,
 		items: string[],
@@ -92,7 +95,7 @@ function createFakeExtensionHost(options?: {
 		eventName: string,
 		event: unknown,
 		ctxOverride?: Partial<ExtensionContext>,
-	) => Promise<void>;
+	) => Promise<unknown>;
 	readonly emitTerminalInput: (
 		data: string,
 	) => { consume?: boolean } | undefined;
@@ -105,6 +108,13 @@ function createFakeExtensionHost(options?: {
 		{ readonly handler: (args: string, ctx: ExtensionContext) => Promise<void> }
 	>();
 	let activeTools: string[] = [];
+	if (options?.nativeBash) {
+		tools.set(
+			"bash",
+			createBashToolDefinition(process.cwd()) as ToolDefinition,
+		);
+		activeTools.push("bash");
+	}
 	const renderers = new Map<string, MessageRenderer<unknown>>();
 	const sentMessages: Array<{
 		readonly message: unknown;
@@ -217,12 +227,14 @@ function createFakeExtensionHost(options?: {
 			eventName: string,
 			event: unknown,
 			ctxOverride?: Partial<ExtensionContext>,
-		): Promise<void> {
+		): Promise<unknown> {
 			settingsThrow = false;
 			const effectiveCtx = { ...ctx, ...ctxOverride } as ExtensionContext;
+			let result: unknown;
 			for (const handler of handlers.get(eventName) ?? []) {
-				await handler(event, effectiveCtx);
+				result = (await handler(event, effectiveCtx)) ?? result;
 			}
+			return result;
 		},
 		emitTerminalInput(data: string) {
 			for (const listener of [...terminalListeners]) {
@@ -1290,56 +1302,271 @@ describe("background-tools extension", () => {
 		expect(fgRes.isError).toBeUndefined();
 	});
 
-	test("excludes background_tasks and rejects background calls in RPC even when it has UI", async () => {
+	for (const child of [false, true]) {
+		const env = child ? { [CHILD_AGENT_PROCESS_ENV]: "1" } : {};
+		const mode = child ? "marked child" : "root";
+
+		test(`${mode} RPC exposes only explicit background execution and admits only the live run`, async () => {
+			// RPC shell overlap is explicit, never timed detachment or stale admission.
+			// Arrange
+			const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
+			const shell = jest.fn(async () => ({ exitCode: 0 }));
+			backgroundTools(host.pi, { env, bashOperations: { exec: shell } });
+			await host.emitLifecycle("session_start", { type: "session_start" });
+			const bash = host.tools.get("bash");
+			if (!bash) {
+				throw new Error("Bash is missing");
+			}
+			const { signal } = new AbortController();
+			const run = (params: Record<string, unknown>, contextSignal = signal) =>
+				bash.execute("call", params, signal, undefined, {
+					...host.ctx,
+					signal: contextSignal,
+				});
+
+			// Act and assert: a caller signal alone is not evidence of an active run.
+			await expect(
+				run({ command: "check", background: true }),
+			).rejects.toThrow();
+			await host.emitLifecycle(
+				"agent_start",
+				{ type: "agent_start" },
+				{ signal },
+			);
+			await expect(
+				run(
+					{ command: "check", background: true },
+					new AbortController().signal,
+				),
+			).rejects.toThrow();
+			await expect(
+				run({ command: "check", wait_seconds: 0 }),
+			).rejects.toThrow();
+			expect(shell).not.toHaveBeenCalled();
+			expect(bash.parameters).toHaveProperty("properties.background");
+			expect(bash.parameters).not.toHaveProperty("properties.wait_seconds");
+			expect(host.pi.getActiveTools()).not.toContain("background_tasks");
+			await host.emitLifecycle("session_shutdown", {
+				type: "session_shutdown",
+			});
+			expect(host.widgetUpdates).toEqual([]);
+		});
+
+		for (const [label, config] of [
+			["global", { enabled: false }],
+			["per-tool", { tools: { bash: { enabled: false } } }],
+		] as const) {
+			test(`${mode} RPC honors ${label} background disablement without disabling foreground bash`, async () => {
+				// Disabled backgrounding cannot spawn, while foreground calls retain the native timeout.
+				// Arrange
+				writeSuiteConfig(config);
+				const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
+				const shell = jest.fn<BashOperations["exec"]>(async () => ({
+					exitCode: 0,
+				}));
+				backgroundTools(host.pi, { env, bashOperations: { exec: shell } });
+				await host.emitLifecycle("session_start", { type: "session_start" });
+				const { signal } = new AbortController();
+				await host.emitLifecycle(
+					"agent_start",
+					{ type: "agent_start" },
+					{ signal },
+				);
+				const bash = host.tools.get("bash");
+				if (!bash) {
+					throw new Error("Bash is missing");
+				}
+				const ctx = { ...host.ctx, signal };
+
+				// Act
+				await expect(
+					bash.execute(
+						"bg",
+						{ command: "check", background: true },
+						signal,
+						undefined,
+						ctx,
+					),
+				).rejects.toThrow();
+				await bash.execute(
+					"fg",
+					{ command: "check", timeout: 1 },
+					signal,
+					undefined,
+					ctx,
+				);
+
+				// Assert
+				expect(bash.parameters).not.toHaveProperty("properties.background");
+				expect(shell).toHaveBeenCalledTimes(1);
+				expect(shell.mock.calls[0]?.[2].timeout).toBe(1);
+			});
+		}
+	}
+
+	test("marked child RPC does not register bash when Pi does not offer it", async () => {
+		// The child override cannot create new shell availability.
+		// Arrange
 		const host = createFakeExtensionHost({ mode: "rpc" });
+		backgroundTools(host.pi, { env: { [CHILD_AGENT_PROCESS_ENV]: "1" } });
+
+		// Act
+		await host.emitLifecycle("session_start", { type: "session_start" });
+
+		// Assert
+		expect(host.tools.has("bash")).toBe(false);
+	});
+
+	test.each([
+		["timeout", "Command timed out after 1 seconds"],
+		["nonzero exit", "Command exited with code 7"],
+	])("RPC delivers a %s outcome at a tool-bearing turn after prior entries", async (failure, message) => {
+		// A failed shell is durable data and needs no wakeup or duplicate delivery.
+		// Arrange
+		const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
 		backgroundTools(host.pi, {
 			env: {},
 			bashOperations: {
-				exec: async (_cmd, _cwd, opts) => {
-					opts.onData(Buffer.from("ok\n"));
-					return { exitCode: 0 };
+				exec: async (_cmd, _cwd, options) => {
+					options.onData(Buffer.from("partial result"));
+					if (failure === "timeout") {
+						throw new Error(`timeout:${options.timeout}`);
+					}
+					return { exitCode: 7 };
 				},
 			},
 		});
 		await host.emitLifecycle("session_start", { type: "session_start" });
-
-		expect(host.pi.getActiveTools()).not.toContain("background_tasks");
-
-		const bashTool = host.tools.get("bash");
-		const tasksTool = host.tools.get("background_tasks");
-		if (bashTool === undefined || tasksTool === undefined) {
-			throw new Error("expected bash and background_tasks tools");
-		}
-		const baseBash = createBashToolDefinition(process.cwd());
-		const bashProps = (
-			bashTool.parameters as unknown as {
-				readonly properties: Record<string, unknown>;
-			}
-		).properties;
-		expect(bashProps["background"]).toBeUndefined();
-		expect(bashProps["wait_seconds"]).toBeUndefined();
-		expect(bashTool.description).toBe(baseBash.description);
-
-		await expect(
-			bashTool.execute(
-				"non-ui-bg",
-				{ command: "echo hi", background: true },
-				undefined,
-				undefined,
-				host.ctx,
-			),
-		).rejects.toThrow("non-interactive");
-
-		const tasksRes = await tasksTool.execute(
-			"non-ui-list",
-			{ action: "list" },
-			undefined,
-			undefined,
-			host.ctx,
+		const { signal } = new AbortController();
+		await host.emitLifecycle(
+			"agent_start",
+			{ type: "agent_start" },
+			{ signal },
 		);
-		expect(tasksRes.isError).toBe(true);
+		const bash = host.tools.get("bash");
+		if (!bash) {
+			throw new Error("Bash is missing");
+		}
+		const prior: CustomEntryDraft = { type: "custom", customType: "prior" };
 
-		await host.emitLifecycle("session_shutdown", { type: "session_shutdown" });
-		expect(host.widgetUpdates).toEqual([]);
+		// Act
+		const launch = await bash.execute(
+			"bg",
+			{ command: "check", background: true, timeout: 1 },
+			signal,
+			undefined,
+			{ ...host.ctx, signal },
+		);
+		await Bun.sleep(0);
+		const result = (await host.emitLifecycle(
+			"turn_end",
+			{ outcome: "completed", toolResults: [{}], entries: [prior] },
+			{ signal },
+		)) as BoundaryResult | undefined;
+		await host.emitLifecycle("agent_end", createAgentEndEvent("stop"), {
+			signal,
+		});
+		const final = await host.emitLifecycle("agent_before_settle", {
+			outcome: "completed",
+			entries: [],
+		});
+
+		// Assert
+		expect(result?.continue).toBe(true);
+		expect(result?.entries).toHaveLength(2);
+		expect(result?.entries?.[0]).toEqual(prior);
+		const draft = result?.entries?.[1];
+		const launchData = launch.structuredContent as { task_id: string };
+		expect(typeof launchData.task_id).toBe("string");
+		expect(draft).toMatchObject({
+			type: "custom_message",
+			customType: BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+			details: { taskId: launchData.task_id, status: "failed" },
+		});
+		if (draft?.type !== "custom_message") {
+			throw new Error("Missing result draft");
+		}
+		expect(draft.content).toContain("partial result");
+		expect(draft.content).toContain(message);
+		expect(final).toBeUndefined();
+		expect(host.sentMessages).toEqual([]);
+	});
+
+	test.each([
+		[false],
+		[true],
+	])("RPC respects Pi's model recovery decision (recovers: %s)", async (recovers) => {
+		// An unrecovered model error cannot trigger a new attempt; native recovery can deliver the pending batch.
+		// Arrange
+		const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
+		backgroundTools(host.pi, {
+			env: {},
+			bashOperations: { exec: async () => ({ exitCode: 0 }) },
+		});
+		await host.emitLifecycle("session_start", { type: "session_start" });
+		const bash = host.tools.get("bash");
+		if (!bash) {
+			throw new Error("Bash is missing");
+		}
+		const { signal } = new AbortController();
+		await host.emitLifecycle(
+			"agent_start",
+			{ type: "agent_start" },
+			{ signal },
+		);
+		await bash.execute(
+			"check",
+			{ command: "check", background: true },
+			signal,
+			undefined,
+			{ ...host.ctx, signal },
+		);
+
+		// Act
+		await host.emitLifecycle("agent_end", createAgentEndEvent("error"), {
+			signal,
+		});
+		if (recovers) {
+			const recovery = new AbortController();
+			await host.emitLifecycle(
+				"agent_start",
+				{ type: "agent_start" },
+				{ signal: recovery.signal },
+			);
+			await host.emitLifecycle("agent_end", createAgentEndEvent("stop"), {
+				signal: recovery.signal,
+			});
+		}
+		const boundary = (await host.emitLifecycle("agent_before_settle", {
+			outcome: recovers ? "completed" : "error",
+			entries: [],
+		})) as BoundaryResult | undefined;
+		await host.emitLifecycle("agent_settled", {
+			type: "agent_settled",
+			aborted: false,
+		});
+		const next = new AbortController();
+		await host.emitLifecycle(
+			"agent_start",
+			{ type: "agent_start" },
+			{ signal: next.signal },
+		);
+		await host.emitLifecycle("agent_end", createAgentEndEvent("stop"), {
+			signal: next.signal,
+		});
+		const subsequent = await host.emitLifecycle("agent_before_settle", {
+			outcome: "completed",
+			entries: [],
+		});
+
+		// Assert
+		if (recovers) {
+			expect(boundary?.continue).toBe(true);
+			expect(boundary?.entries).toHaveLength(1);
+		} else {
+			expect(boundary).toBeUndefined();
+		}
+		expect(subsequent).toBeUndefined();
+		expect(host.sentMessages).toEqual([]);
 	});
 });

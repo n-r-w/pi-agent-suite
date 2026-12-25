@@ -11,6 +11,7 @@ import {
 	DEFAULT_BACKGROUND_TASKS_CONFIG,
 	MILLISECONDS_PER_SECOND,
 	readBackgroundTasksConfig,
+	resolveToolBackgroundConfig,
 } from "../../shared/background-tasks/config.ts";
 import {
 	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
@@ -25,12 +26,16 @@ import {
 	type SessionStatusRowHandle,
 } from "../../shared/session-status-panel.ts";
 import { registerPackageTool } from "../../shared/tool-presentation/registry.ts";
-import { createBackgroundBashToolDefinition } from "./bash-tool.ts";
+import {
+	type BashBackgroundMode,
+	createBackgroundBashToolDefinition,
+} from "./bash-tool.ts";
 import {
 	BACKGROUND_TASKS_TOOL_NAME,
 	createBackgroundTasksToolDefinition,
 } from "./control-tool.ts";
 import { createBackgroundTaskResultRenderer } from "./message-renderer.ts";
+import { RpcBashTasks } from "./rpc-bash-tasks.ts";
 import { registerTasksCommand } from "./tasks-command.ts";
 
 const BACKGROUND_STATUS_ROW_KEY = "background-tasks";
@@ -43,16 +48,25 @@ export interface BackgroundToolsDependencies {
 	readonly bashOperations?: BashOperations | undefined;
 }
 
+/** Per-extension state for session configuration and presentation. */
 interface ExtensionRuntimeState {
 	readonly runtimeEnv: NodeJS.ProcessEnv;
 	readonly dependencies: BackgroundToolsDependencies | undefined;
+	/** Isolated RPC owner, independent of TUI tasks and wakeups. */
+	readonly rpcTasks: RpcBashTasks;
+	/** Root's shared coordinator for the existing interactive path. */
 	coordinator: BackgroundTaskCoordinator | undefined;
-	configLoadedValid: boolean;
-	advertisedBashBackground: boolean;
+	/** Last registered bash schema, absent before a child override. */
+	bashMode: BashBackgroundMode | undefined;
+	/** Active presentation row when terminal controls are enabled. */
 	statusRowHandle: SessionStatusRowHandle | undefined;
+	/** Releases the terminal shortcut binding. */
 	terminalInputUnsubscribe: (() => void) | undefined;
+	/** Releases the UI subscription and its hint timer. */
 	coordinatorUnsubscribe: (() => void) | undefined;
+	/** Inhibits shortcuts while an extension prompt is open. */
 	activeUiPromptDepth: number;
+	/** Invalidates asynchronous initialization when a session is replaced or shut down. */
 	lifecycleEpoch: number;
 }
 
@@ -74,9 +88,9 @@ export default function backgroundTools(
 	const state: ExtensionRuntimeState = {
 		runtimeEnv,
 		dependencies,
+		rpcTasks: new RpcBashTasks(),
 		coordinator: isChild ? undefined : getOrCreateBackgroundTaskCoordinator(pi),
-		configLoadedValid: true,
-		advertisedBashBackground: true,
+		bashMode: undefined,
 		statusRowHandle: undefined,
 		terminalInputUnsubscribe: undefined,
 		coordinatorUnsubscribe: undefined,
@@ -84,16 +98,21 @@ export default function backgroundTools(
 		lifecycleEpoch: 0,
 	};
 
+	state.rpcTasks.bind(pi);
+	pi.on("session_start", async (_event, ctx) => {
+		await handleSessionStartLifecycle(pi, ctx, state, isChild);
+	});
+	pi.on("session_shutdown", () => {
+		state.lifecycleEpoch += 1;
+		state.rpcTasks.clear();
+		disposeUiBindings(state);
+		state.activeUiPromptDepth = 0;
+		state.coordinator?.handleSessionShutdown();
+		state.coordinator = undefined;
+	});
+
 	if (!isChild) {
-		registerPackageTool(
-			pi,
-			createBackgroundBashToolDefinition({
-				pi,
-				env: runtimeEnv,
-				bashOperations: dependencies?.bashOperations,
-				advertiseBackground: true,
-			}),
-		);
+		registerBash(pi, state, "interactive");
 		registerPackageTool(
 			pi,
 			createBackgroundTasksToolDefinition({
@@ -105,17 +124,15 @@ export default function backgroundTools(
 			BACKGROUND_TASKS_TOOL_NAME,
 		]);
 		registerTasksCommand(pi, () => state.coordinator);
-		registerBackgroundLifecycleHandlers(pi, state);
+		registerInteractiveLifecycleHandlers(pi, state);
 	}
 }
 
-function registerBackgroundLifecycleHandlers(
+/** Wires the root's existing interactive task lifecycle and controls. */
+function registerInteractiveLifecycleHandlers(
 	pi: ExtensionAPI,
 	state: ExtensionRuntimeState,
 ): void {
-	pi.on("session_start", async (_event, ctx) => {
-		await handleSessionStartLifecycle(pi, ctx, state);
-	});
 	pi.on("ui_prompt_start", () => {
 		state.activeUiPromptDepth += 1;
 	});
@@ -134,64 +151,70 @@ function registerBackgroundLifecycleHandlers(
 	pi.on("session_compact_failed", (event) => {
 		state.coordinator?.handleSessionCompactEnd(event.aborted);
 	});
-	pi.on("session_shutdown", () => {
-		state.lifecycleEpoch += 1;
-		disposeUiBindings(state);
-		state.activeUiPromptDepth = 0;
-		state.coordinator?.handleSessionShutdown();
-		state.coordinator = undefined;
-	});
 }
 
+/** Resolves bash admission and presentation from Pi mode and effective session configuration. */
 async function handleSessionStartLifecycle(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	state: ExtensionRuntimeState,
+	isChild: boolean,
 ): Promise<void> {
 	const epoch = ++state.lifecycleEpoch;
-	disposeUiBindings(state);
-	state.activeUiPromptDepth = 0;
-	const activeCoordinator = getOrCreateBackgroundTaskCoordinator(pi);
-	state.coordinator = activeCoordinator;
-	activeCoordinator.handleSessionStart(ctx.sessionManager);
-
-	const configResult = await readBackgroundTasksConfig();
+	state.rpcTasks.clear();
+	const rpc = ctx.mode === "rpc";
+	// Never add bash to a child catalog that did not have it.
 	if (
-		epoch !== state.lifecycleEpoch ||
-		state.coordinator !== activeCoordinator
+		isChild &&
+		(!rpc || !pi.getAllTools().some(({ name }) => name === "bash"))
 	) {
 		return;
 	}
+
+	disposeUiBindings(state);
+	state.activeUiPromptDepth = 0;
+	const activeCoordinator = isChild
+		? undefined
+		: getOrCreateBackgroundTaskCoordinator(pi);
+	state.coordinator = activeCoordinator;
+	activeCoordinator?.handleSessionStart(ctx.sessionManager);
+
+	const configResult = await readBackgroundTasksConfig();
+	if (epoch !== state.lifecycleEpoch) {
+		return;
+	}
+	const config =
+		configResult.kind === "valid"
+			? configResult.config
+			: {
+					...DEFAULT_BACKGROUND_TASKS_CONFIG,
+					enabled: false,
+				};
+	activeCoordinator?.setConfig(config);
 	if (configResult.kind === "invalid") {
-		state.configLoadedValid = false;
-		activeCoordinator.setConfig({
-			...DEFAULT_BACKGROUND_TASKS_CONFIG,
-			enabled: false,
-		});
 		reportConfigIssue(ctx, configResult.issue);
-	} else {
-		state.configLoadedValid = true;
-		activeCoordinator.setConfig(configResult.config);
 	}
 
 	const interactiveTui = isInteractiveTuiSession(ctx);
-	const nextAdvertiseBashBackground =
-		interactiveTui &&
-		state.configLoadedValid &&
-		activeCoordinator.isEnabledForTool("bash");
-	if (nextAdvertiseBashBackground !== state.advertisedBashBackground) {
-		state.advertisedBashBackground = nextAdvertiseBashBackground;
-		registerPackageTool(
-			pi,
-			createBackgroundBashToolDefinition({
-				pi,
-				env: state.runtimeEnv,
-				bashOperations: state.dependencies?.bashOperations,
-				advertiseBackground: nextAdvertiseBashBackground,
-			}),
-		);
+	const enabledMode = rpc ? "rpc" : "interactive";
+	const bashEnabled =
+		(rpc || interactiveTui) &&
+		resolveToolBackgroundConfig(config, "bash").enabled;
+	registerBash(pi, state, bashEnabled ? enabledMode : "none");
+	if (activeCoordinator) {
+		const allowControls = interactiveTui && config.enabled;
+		updateBackgroundTasksToolFilter(pi, allowControls);
+		if (allowControls) {
+			attachSessionUiBindings(pi, ctx, activeCoordinator, state);
+		}
 	}
+}
 
+/** Keeps the interactive control tool out of other modes. */
+function updateBackgroundTasksToolFilter(
+	pi: ExtensionAPI,
+	allowed: boolean,
+): void {
 	if (
 		typeof (pi as { readonly getActiveTools?: unknown }).getActiveTools ===
 			"function" &&
@@ -199,27 +222,36 @@ async function handleSessionStartLifecycle(
 			"function" &&
 		typeof (pi as { readonly getAllTools?: unknown }).getAllTools === "function"
 	) {
-		const allowBackgroundTasksTool =
-			interactiveTui &&
-			state.configLoadedValid &&
-			activeCoordinator.getConfig().enabled;
 		getAgentRuntimeComposition(pi).setRestrictiveToolFilter(
 			"background-tools:interactive-only",
-			allowBackgroundTasksTool
+			allowed
 				? undefined
 				: (toolNames) =>
 						toolNames.filter((name) => name !== BACKGROUND_TASKS_TOOL_NAME),
 		);
 	}
+}
 
-	if (
-		!interactiveTui ||
-		!state.configLoadedValid ||
-		!activeCoordinator.getConfig().enabled
-	) {
+/** Replaces the bash definition without changing Pi's active tool selection. */
+function registerBash(
+	pi: ExtensionAPI,
+	state: ExtensionRuntimeState,
+	mode: BashBackgroundMode,
+): void {
+	if (mode === state.bashMode) {
 		return;
 	}
-	attachSessionUiBindings(pi, ctx, activeCoordinator, state);
+	registerPackageTool(
+		pi,
+		createBackgroundBashToolDefinition({
+			pi,
+			env: state.runtimeEnv,
+			bashOperations: state.dependencies?.bashOperations,
+			backgroundMode: mode,
+			launchRpcBash: (options) => state.rpcTasks.launch(options),
+		}),
+	);
+	state.bashMode = mode;
 }
 
 function attachSessionUiBindings(
