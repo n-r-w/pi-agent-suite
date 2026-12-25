@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- RPC orchestrators and subagents can run bash commands in the background while working on other tasks. Results return before the request settles, cancellation stops outstanding commands, and completion notifications wait for final success.
+
 ## [2.25.2] - 2026-12-25
 
 ### Changed

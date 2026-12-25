@@ -2,14 +2,14 @@
 
 ## Purpose
 
-`background-tools` enables non-blocking background execution and callback wakeup for long-running tools in an interactive root TUI session:
+`background-tools` supports [managed bash within a Pi RPC run](#rpc-bash) and background tools with callback wakeup in an interactive root TUI session. In the interactive session:
 
 - It initializes the per-session background task coordinator shared across `pi-package` extensions (`bash`, `subagent_query`, `convene_council`, `consult_advisor`, `describe_image`, generated MCP tools, and `subagent_wait` when called in a TUI session).
 - It wraps Pi's built-in `bash` tool with optional `background` and `wait_seconds` parameters, partial output preservation on transition.
 - It provides the unified `background_tasks` tool (`action: "list" | "stop"`) and the `/tasks` command so either the agent or the user can inspect and stop running background tool tasks (`bg-*`) and active subagents (`#sessionId`), even while the orchestrator is idle.
 - It handles interactive `Ctrl+B` manual backgrounding, publishes a `Background` row in the compact session status panel, and renders `background-task-result` callback messages.
 
-When a tool moves to the background—immediately via `background: true` or `wait_seconds: 0`, automatically after `waitTimeoutSeconds` / `wait_seconds`, or manually via `Ctrl+B`—the foreground tool call resolves with a structured handle so the agent can finish its turn and the user can keep messaging the orchestrator. When the background task finishes, fails, or aborts, the coordinator sends a `background-task-result` callback that resumes an idle session automatically or queues for the next turn boundary.
+In the TUI, when a tool moves to the background—immediately via `background: true` or `wait_seconds: 0`, automatically after `waitTimeoutSeconds` / `wait_seconds`, or manually via `Ctrl+B`—the foreground tool call resolves with a structured handle so the agent can finish its turn and the user can keep messaging the orchestrator. When the background task finishes, fails, or aborts, the coordinator sends a `background-task-result` callback that resumes an idle session automatically or queues for the next turn boundary.
 
 In `pi-package/package.json`, `background-tools` is registered after `system-prompt` and `project-rules` and before `mcp-wrapper`, `enable-tools`, and `main-agent-selection` so `mcp-wrapper` and downstream tool-policy extensions see the `bash` override and active coordinator at `session_start`, while `mcp-wrapper` also resolves the coordinator lazily at call, render, and shutdown time.
 
@@ -82,6 +82,22 @@ For `bash`:
 - `outputSchema` and `structuredContent` preserve Pi's `output`, `truncated`, `full_output_path`, `full_output_error`, `exit_code`, and `wall_time_seconds`, and add optional `backgrounded` (`boolean`) and `task_id` (`string`) when backgrounded.
 - The tool call header shows the command. The background start result shows the task ID and any partial output. If the command moves to the background after starting in the foreground, the result also shows why it moved and how long it ran in the foreground. The partial output also remains in `structuredContent.output`.
 
+## RPC bash
+
+In root and child RPC sessions that load this extension and allow Pi's built-in `bash`, the model can request:
+
+```json
+{ "command": "bun run typecheck", "background": true, "timeout": 120 }
+```
+
+The call returns a `task_id` immediately so the agent can do other work. Pi delivers each command's output or failure with that ID in the same RPC run. Results already available after tool calls can reach the next model request. If the agent finishes first, Pi waits for the remaining commands and lets the agent act on their results before `agent_settled`. This also covers new commands started while processing earlier results. An unrecovered model error does not trigger a retry for result delivery.
+
+- If a child already uses a different bash provider, it keeps that provider and its execution environment. This extension does not add background support to it.
+- Without `background: true`, bash waits normally. Global and per-bash enablement apply. RPC does not offer `wait_seconds`, timer-based detachment or interactive task controls. The interactive `deliverAs` and `abortOnEscape` settings do not govern RPC commands.
+- A managed command holds the run open until it ends, times out or is cancelled. Pi never classifies commands by name or age. If a process should outlive the request, the agent must launch it independently rather than rely on this flag.
+- RPC `abort` stops outstanding managed shells and drops pending results without waking the model. This also applies if an extension aborts the run before a separate recovery prompt. Already delivered results remain in history.
+- Hosts continue to wait for `agent_settled`, not `agent_end`. No callback starts another run after settlement. The host's own RPC `bash` command and other model tools are unchanged.
+
 ## Compact session status panel
 
 In interactive TUI mode, the shared session status panel above Pi's editor shows the background task count and, once a foreground task reaches the configured delay, the shortcut hint:
@@ -102,7 +118,7 @@ RPC and print modes do not construct or publish the status panel row.
 - **Tool call badges**: `bash`, `convene_council`, `consult_advisor`, `describe_image`, and generated MCP tools display `[background]` (for `background: true` or `wait_seconds: 0`) or `(wait <N>s)` in `renderCall`. The shortcut hint appears only in the status panel, not in tool cards.
 - **`background-task-result` message renderer**: Renders inside a themed `Box` (`toolSuccessBg` for `completed`, `toolErrorBg` for `failed` or `aborted`) with semantic status icons (`✓` for `completed`, `■` for `aborted`, `✗` for `failed`), task ID, tool name, duration, and label. The compact header uses one row and clips the task label only when it does not fit. `Ctrl+O` shows the full label, wrapped to the available width. Compact mode wraps the output to the terminal width and shows the first four screen lines (keeping text-only preview and showing an expand hint when images or extra lines are present). Expanded mode (`Ctrl+O`) renders the full output as Markdown and displays any attached images inline below the box (respecting terminal capabilities and `terminal.showImages` / `terminal.imageWidthCells`, or falling back to readable `[mimeType]` text descriptions when disabled or unsupported).
 
-## Lifecycle, compaction, and cancellation
+## Interactive lifecycle, compaction, and cancellation
 
 - **Normal `agent_end`**: Running background tasks survive completed turns and keep their own independent `AbortController` decoupled from the foreground turn signal.
 - **Cancellation (`Escape`)**: When `abortOnEscape` is `true`, cancellation stops running background tasks and suppresses results that finish as the run aborts. Interactive `Escape` clears Pi's queue before aborting; if a host calls `session.abort()` without clearing the queue (such as RPC `abort` without `clear_queue`), a result already queued in Pi before the abort remains under host queue control. (`run-subagent` preserves its own `Escape` handling independently; see [run-subagent](run-subagent.md#pi-cancellation).)
@@ -111,6 +127,6 @@ RPC and print modes do not construct or publish the status panel row.
 - **Branch changes**: A task keeps running when you switch branches. Its result is delivered only if the active branch contains the original tool call at delivery time. Otherwise the result is discarded, even if you return later.
 - **Compaction**: An automatic interruption by `compaction-trigger` keeps background tasks and subagents running and does not send the final completion notification. Tool results and live subagent feedback share one queue and are delivered in completion order after compaction. If Pi cancels compaction, delivering buffered results does not start a new run.
 - **`session_start` and `session_shutdown`**: `session_start` reloads configuration safely across async races and re-acquires UI bindings; `session_shutdown` aborts active tasks, discards buffered callbacks, unsubscribes `pi.events` listeners, and marks the coordinator stale.
-- **Child agent and non-interactive processes**: Processes with `PI_AGENT_SUITE_CHILD_AGENT_PROCESS=1` do not start a background coordinator, skip UI/lifecycle bindings, omit `background_tasks`, `/tasks`, and the `bash` override (leaving Pi's built-in synchronous `bash` untouched), and omit `background` / `wait_seconds` from all package tool schemas and descriptions so child RPC `agent_settled` completion remains deterministic. Root RPC, print, and JSON sessions also keep supported tools in the foreground without timeout backgrounding, omit `background_tasks` from active tools, and reject explicit `background: true` or `wait_seconds` arguments provided for package background execution. RPC UI requests such as notifications and dialogs remain available.
+- **Other modes**: Child processes do not start the interactive coordinator or register interactive controls. Print and JSON sessions do not offer background execution. RPC exposes only [explicit background bash](#rpc-bash); other package tools stay synchronous. RPC UI notifications and dialogs remain available.
 
 See also: [run-subagent](run-subagent.md), [convene-council](convene-council.md), [consult-advisor](consult-advisor.md), [vision](vision.md), [mcp-wrapper](mcp-wrapper.md), [completion-sound](completion-sound.md), and [cmux](cmux.md).

@@ -37,21 +37,19 @@ import {
 } from "./config.ts";
 import {
 	type ActiveSubagentSummary,
-	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
 	BACKGROUND_TASKS_ACTIVE_COUNT_CHANNEL,
 	BACKGROUND_TASKS_COORDINATOR_CHANNEL,
-	type BackgroundCallbackMessageContent,
 	type BackgroundCoordinatorSnapshot,
 	type BackgroundSnapshotListener,
 	type BackgroundTaskCoordinator,
 	type BackgroundTaskCoordinatorOptions,
 	type BackgroundTaskHandle,
 	type BackgroundTaskPhase,
-	type BackgroundTaskResultDetails,
 	type BackgroundTaskSettlement,
 	type BackgroundTaskSnapshot,
 	type BackgroundTasksConfig,
 	type BackgroundTransitionReason,
+	buildCallbackPayload,
 	type ForegroundTaskHandle,
 	type ForegroundTaskRegistration,
 	type ImmediateBackgroundTaskRegistration,
@@ -74,13 +72,6 @@ interface CoordinatorSlot {
 
 interface ActiveCountSlot {
 	count: number;
-}
-
-interface CustomMessagePayload {
-	readonly customType: typeof BACKGROUND_TASK_RESULT_CUSTOM_TYPE;
-	readonly content: BackgroundCallbackMessageContent;
-	readonly display: true;
-	readonly details: BackgroundTaskResultDetails;
 }
 
 interface TrackedTask {
@@ -199,8 +190,8 @@ export function getActiveAsyncWorkCount(pi: ExtensionAPI): number {
 }
 
 /**
- * Serializes completion notification checks around async config reads so notifications are
- * suppressed whenever async work is running, queued, or settles mid-agent_end.
+ * Defers successful RPC completions to settlement and guards other completions
+ * against asynchronous work that is active, queued, or changes during a config read.
  */
 export async function runCompletionNotificationGate<T>(options: {
 	readonly pi: ExtensionAPI;
@@ -217,9 +208,20 @@ export async function runCompletionNotificationGate<T>(options: {
 		recordAgentEndState(options.pi, options.event, options.ctx);
 		return undefined;
 	}
+	const { ctx } = options;
+	// Pi may continue RPC after agent_end without a task or callback in the interactive queue.
+	if (
+		typeof ctx === "object" &&
+		ctx !== null &&
+		"mode" in ctx &&
+		ctx.mode === "rpc"
+	) {
+		options.onPendingCallbackDefer?.();
+		return undefined;
+	}
 	const outcome = await evaluateCompletionGate(
 		options.pi,
-		options.ctx,
+		ctx,
 		options.readConfig,
 	);
 	if (outcome.pendingCallbackOnly) {
@@ -229,8 +231,8 @@ export async function runCompletionNotificationGate<T>(options: {
 }
 
 /**
- * Re-evaluates a callback-deferred completion notification at agent_settled, when Pi
- * guarantees queued follow-ups were either delivered or cleared (e.g. via Alt+Up dequeue).
+ * Checks deferred notifications at agent_settled, when Pi will not continue the
+ * run and queued follow-ups have been delivered or cleared.
  */
 export async function runSettledCompletionNotificationGate<T>(options: {
 	readonly pi: ExtensionAPI;
@@ -742,29 +744,6 @@ class BackgroundTaskCoordinatorImpl implements BackgroundTaskCoordinator {
 			listener(snapshot);
 		}
 	}
-}
-
-function buildCallbackPayload(
-	task: TrackedTask,
-	settlement: BackgroundTaskSettlement,
-): CustomMessagePayload {
-	const details: BackgroundTaskResultDetails = {
-		taskId: task.taskId,
-		toolName: task.toolName,
-		label: task.label,
-		status: settlement.status,
-		durationMs: Math.max(0, settlement.durationMs),
-		...(settlement.summary === undefined
-			? {}
-			: { summary: settlement.summary }),
-		...(settlement.error === undefined ? {} : { error: settlement.error }),
-	};
-	return {
-		customType: BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
-		content: settlement.content,
-		display: true,
-		details,
-	};
 }
 
 function toTaskSnapshot(task: TrackedTask): BackgroundTaskSnapshot {

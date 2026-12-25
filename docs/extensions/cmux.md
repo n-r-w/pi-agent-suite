@@ -30,6 +30,8 @@ Unsupported keys make the configuration invalid. Invalid configuration disables 
 
 ## Behavior
 
+In RPC mode, success is checked at `agent_settled`, not after a provisional response that may still be followed by background results.
+
 - Sends notifications only for completed top-level pi agent runs.
 - Does not send notifications for child agent runs.
 - Suppresses notifications on intermediate `agent_end` turns while any background task ([background-tools](background-tools.md)) or active direct/nested subagent or wait ([run-subagent](run-subagent.md)) is still running, notifying once the final turn completes with no active asynchronous work remaining.

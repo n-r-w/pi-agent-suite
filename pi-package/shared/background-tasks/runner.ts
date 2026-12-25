@@ -123,11 +123,11 @@ function resolveWaitTimeoutMs<T>(
 	return coordinator.getWaitTimeoutMsForTool(options.toolName);
 }
 
+/** Starts immediate execution tracked by the interactive coordinator. */
 function runImmediateBackground<T>(
 	options: RunWithBackgroundSupportOptions<T>,
 	coordinator: BackgroundTaskCoordinator,
 ): Promise<AgentToolResult<T>> {
-	const now = options.now ?? (() => Date.now());
 	const taskAbortController = new AbortController();
 	const handle = coordinator.registerImmediateBackgroundTask({
 		toolCallId: options.toolCallId,
@@ -135,39 +135,34 @@ function runImmediateBackground<T>(
 		label: options.label,
 		abortController: taskAbortController,
 	});
-	const noopUpdate: AgentToolUpdateCallback<T> = () => {};
-
-	startTaskPromise(options, taskAbortController.signal, noopUpdate).then(
-		(result) => {
-			settleBackgroundFromResult({
-				handle,
-				taskSignal: taskAbortController.signal,
-				now,
-				options,
-				result,
-			});
-		},
-		(error: unknown) => {
-			settleBackgroundFromError({
-				handle,
-				taskSignal: taskAbortController.signal,
-				now,
-				options,
-				error,
-			});
-		},
-	);
-
 	return Promise.resolve(
-		formatBackgroundStart(options, {
-			taskId: handle.taskId,
-			toolName: options.toolName,
-			label: options.label,
-			reason: "explicit",
-			elapsedMs: 0,
-			lastPartialResult: undefined,
-		}),
+		startImmediateBackgroundTask(options, handle, taskAbortController.signal)
+			.started,
 	);
+}
+
+/** Runs an immediate task once, reporting its handle and joinable settlement separately. */
+export function startImmediateBackgroundTask<T>(
+	options: RunWithBackgroundSupportOptions<T>,
+	handle: BackgroundTaskHandle,
+	taskSignal: AbortSignal,
+): { started: AgentToolResult<T>; finished: Promise<void> } {
+	const now = options.now ?? Date.now;
+	const finished = startTaskPromise(options, taskSignal, () => {}).then(
+		(result) =>
+			settleBackgroundFromResult({ handle, taskSignal, now, options, result }),
+		(error: unknown) =>
+			settleBackgroundFromError({ handle, taskSignal, now, options, error }),
+	);
+	const started = formatBackgroundStart(options, {
+		taskId: handle.taskId,
+		toolName: options.toolName,
+		label: options.label,
+		reason: "explicit",
+		elapsedMs: 0,
+		lastPartialResult: undefined,
+	});
+	return { started, finished };
 }
 
 function resolveTimerFns<T>(options: RunWithBackgroundSupportOptions<T>): {
