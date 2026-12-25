@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.25.2] - 2026-12-25
+
 ### Changed
 
 - `subagent_query` now waits for the answer by default so callers receive it directly instead of a background task ID. To keep background queries available, set `tools.subagent_query.enabled` to `true` in `agent-suite/background-tools/config.json`.
