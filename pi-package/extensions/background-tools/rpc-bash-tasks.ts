@@ -7,8 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { isAbortedAgentRun } from "../../shared/agent-end-state.ts";
 import {
-	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
-	type BackgroundTaskResultDetails,
+	buildCallbackPayload,
 	type RunWithBackgroundSupportOptions,
 } from "../../shared/background-tasks/contracts.ts";
 import { startImmediateBackgroundTask } from "../../shared/background-tasks/runner.ts";
@@ -54,25 +53,16 @@ export class RpcBashTasks {
 			{
 				taskId,
 				startedAt: Date.now(),
-				settleBackground: ({ content, status, durationMs, summary, error }) => {
+				settleBackground: (settlement) => {
 					if (run.taskSignal.aborted) {
 						return;
 					}
-					const details: BackgroundTaskResultDetails = {
-						taskId,
-						toolName: options.toolName,
-						label: options.label,
-						status,
-						durationMs,
-						...(summary === undefined ? {} : { summary }),
-						...(error === undefined ? {} : { error }),
-					};
 					this.completed.push({
 						type: "custom_message",
-						customType: BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
-						content,
-						display: true,
-						details,
+						...buildCallbackPayload(
+							{ taskId, toolName: options.toolName, label: options.label },
+							settlement,
+						),
 					});
 				},
 			},

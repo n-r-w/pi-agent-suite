@@ -509,7 +509,7 @@ Each normally terminal invocation produces one feedback value with status `succe
 
 Feedback returned by a wait is not duplicated in owner history. If several selected children finish before one wait settles, the wait returns one feedback value and the others enter owner history. Those other values cannot be consumed by a later wait.
 
-When the child loads [background-tools](background-tools.md#rpc-bash) and has bash access, it can overlap explicit background commands with other work. The child processes their results before normal settlement. Aborting a Pi run stops its managed shells even when the child invocation continues with a separate recovery prompt.
+When [background execution](background-tools.md#rpc-bash) is enabled for the child's built-in bash, it can overlap explicit background commands with other work. The child processes their results before normal settlement. Aborting a Pi run stops its managed shells even when the child invocation continues with a separate recovery prompt.
 
 A hidden `compaction-trigger-interruption` message marks threshold compaction as part of the active child invocation. The following intermediate `agent_settled` produces no feedback and does not stop the child process. The first assistant result after compaction restores normal completion handling. Failed manual compaction produces failure feedback with the compaction diagnostic. Parent cancellation and transport failure remain immediate terminal outcomes.
 

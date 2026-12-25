@@ -37,21 +37,19 @@ import {
 } from "./config.ts";
 import {
 	type ActiveSubagentSummary,
-	BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
 	BACKGROUND_TASKS_ACTIVE_COUNT_CHANNEL,
 	BACKGROUND_TASKS_COORDINATOR_CHANNEL,
-	type BackgroundCallbackMessageContent,
 	type BackgroundCoordinatorSnapshot,
 	type BackgroundSnapshotListener,
 	type BackgroundTaskCoordinator,
 	type BackgroundTaskCoordinatorOptions,
 	type BackgroundTaskHandle,
 	type BackgroundTaskPhase,
-	type BackgroundTaskResultDetails,
 	type BackgroundTaskSettlement,
 	type BackgroundTaskSnapshot,
 	type BackgroundTasksConfig,
 	type BackgroundTransitionReason,
+	buildCallbackPayload,
 	type ForegroundTaskHandle,
 	type ForegroundTaskRegistration,
 	type ImmediateBackgroundTaskRegistration,
@@ -74,13 +72,6 @@ interface CoordinatorSlot {
 
 interface ActiveCountSlot {
 	count: number;
-}
-
-interface CustomMessagePayload {
-	readonly customType: typeof BACKGROUND_TASK_RESULT_CUSTOM_TYPE;
-	readonly content: BackgroundCallbackMessageContent;
-	readonly display: true;
-	readonly details: BackgroundTaskResultDetails;
 }
 
 interface TrackedTask {
@@ -753,29 +744,6 @@ class BackgroundTaskCoordinatorImpl implements BackgroundTaskCoordinator {
 			listener(snapshot);
 		}
 	}
-}
-
-function buildCallbackPayload(
-	task: TrackedTask,
-	settlement: BackgroundTaskSettlement,
-): CustomMessagePayload {
-	const details: BackgroundTaskResultDetails = {
-		taskId: task.taskId,
-		toolName: task.toolName,
-		label: task.label,
-		status: settlement.status,
-		durationMs: Math.max(0, settlement.durationMs),
-		...(settlement.summary === undefined
-			? {}
-			: { summary: settlement.summary }),
-		...(settlement.error === undefined ? {} : { error: settlement.error }),
-	};
-	return {
-		customType: BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
-		content: settlement.content,
-		display: true,
-		details,
-	};
 }
 
 function toTaskSnapshot(task: TrackedTask): BackgroundTaskSnapshot {

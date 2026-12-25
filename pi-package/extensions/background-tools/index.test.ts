@@ -1504,17 +1504,92 @@ describe("background-tools extension", () => {
 		expect(host.tools.has("bash")).toBe(false);
 	});
 
+	test("RPC abort cancels the live shell before the join and drops pending results", async () => {
+		// SCN.03: abort during a model turn with one finished and one outstanding shell.
+		// Arrange
+		const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
+		const shellAborted = jest.fn();
+		backgroundTools(host.pi, {
+			env: {},
+			bashOperations: {
+				exec: async (command, _cwd, { signal }) => {
+					if (command !== "slow") {
+						return { exitCode: 0 };
+					}
+					return new Promise<{ exitCode: number }>((_resolve, reject) => {
+						signal?.addEventListener(
+							"abort",
+							() => {
+								shellAborted();
+								reject(new Error("aborted"));
+							},
+							{ once: true },
+						);
+					});
+				},
+			},
+		});
+		await host.emitLifecycle("session_start", { type: "session_start" });
+		const bash = host.tools.get("bash");
+		if (!bash) {
+			throw new Error("Bash is missing");
+		}
+		const run = new AbortController();
+		const { signal } = run;
+		await host.emitLifecycle(
+			"agent_start",
+			{ type: "agent_start" },
+			{ signal },
+		);
+		for (const command of ["fast", "slow"]) {
+			await bash.execute(
+				command,
+				{ command, background: true },
+				signal,
+				undefined,
+				{ ...host.ctx, signal },
+			);
+		}
+		await Bun.sleep(0);
+		expect(shellAborted).not.toHaveBeenCalled();
+
+		// Act
+		run.abort();
+		const abortedBeforeJoin = shellAborted.mock.calls.length;
+		await host.emitLifecycle("agent_end", createAgentEndEvent("aborted"), {
+			signal,
+		});
+		await host.emitLifecycle("agent_settled", {
+			type: "agent_settled",
+			aborted: true,
+		});
+		const next = { signal: new AbortController().signal };
+		await host.emitLifecycle("agent_start", { type: "agent_start" }, next);
+		await host.emitLifecycle("agent_end", createAgentEndEvent("stop"), next);
+		const subsequent = await host.emitLifecycle("agent_before_settle", {
+			outcome: "completed",
+			entries: [],
+		});
+
+		// Assert
+		expect(abortedBeforeJoin).toBe(1);
+		expect(subsequent).toBeUndefined();
+		expect(host.sentMessages).toEqual([]);
+	});
+
 	test.each([
-		["timeout", "Command timed out after 1 seconds"],
-		["nonzero exit", "Command exited with code 7"],
-	])("RPC delivers a %s outcome at a tool-bearing turn after prior entries", async (failure, message) => {
+		"timeout",
+		"nonzero exit",
+	])("RPC delivers a %s outcome at a tool-bearing turn after prior entries", async (failure) => {
 		// A failed shell is durable data and needs no wakeup or duplicate delivery.
 		// Arrange
 		const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
+		const observedTimeouts: (number | undefined)[] = [];
 		backgroundTools(host.pi, {
 			env: {},
 			bashOperations: {
 				exec: async (_cmd, _cwd, options) => {
+					observedTimeouts.push(options.timeout);
 					options.onData(Buffer.from("partial result"));
 					if (failure === "timeout") {
 						throw new Error(`timeout:${options.timeout}`);
@@ -1536,13 +1611,28 @@ describe("background-tools extension", () => {
 		}
 		const prior: CustomEntryDraft = { type: "custom", customType: "prior" };
 
+		const params = { command: "check", timeout: 1 };
+		const ctx = { ...host.ctx, signal };
+		const foreground = await bash
+			.execute("fg", params, signal, undefined, ctx)
+			.catch((error: unknown) => {
+				if (!(error instanceof Error)) {
+					throw error;
+				}
+				return error;
+			});
+		const nativeOutput =
+			foreground instanceof Error
+				? foreground.message
+				: (foreground.content.find((part) => part.type === "text")?.text ?? "");
+
 		// Act
 		const launch = await bash.execute(
 			"bg",
-			{ command: "check", background: true, timeout: 1 },
+			{ ...params, background: true },
 			signal,
 			undefined,
-			{ ...host.ctx, signal },
+			ctx,
 		);
 		await Bun.sleep(0);
 		const result = (await host.emitLifecycle(
@@ -1568,13 +1658,31 @@ describe("background-tools extension", () => {
 		expect(draft).toMatchObject({
 			type: "custom_message",
 			customType: BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
-			details: { taskId: launchData.task_id, status: "failed" },
+			display: true,
+			details: {
+				taskId: launchData.task_id,
+				toolName: "bash",
+				label: params.command,
+				status: "failed",
+				durationMs: expect.any(Number),
+				summary: nativeOutput,
+				error: nativeOutput,
+			},
 		});
 		if (draft?.type !== "custom_message") {
 			throw new Error("Missing result draft");
 		}
-		expect(draft.content).toContain("partial result");
-		expect(draft.content).toContain(message);
+		if (failure === "timeout") {
+			expect(foreground).toBeInstanceOf(Error);
+		} else {
+			expect(foreground).toMatchObject({
+				isError: true,
+				structuredContent: { exit_code: 7 },
+			});
+		}
+		expect(nativeOutput).toContain("partial result");
+		expect(draft.content).toContain(nativeOutput);
+		expect(observedTimeouts).toEqual([1, 1]);
 		expect(final).toBeUndefined();
 		expect(host.sentMessages).toEqual([]);
 	});

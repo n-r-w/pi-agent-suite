@@ -1,9 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ToolCall } from "@earendil-works/pi-ai";
+import { BACKGROUND_TASK_RESULT_CUSTOM_TYPE } from "../../pi-package/shared/background-tasks/contracts";
 import { alive, startProbe } from "../support/rpc-background-bash-process";
-
-/** Recognizes the failed check’s native exit status. */
-const exitSeven = /\bcode 7\b/;
 
 /** A gate that cannot hang the old synchronous tool, even if the test stops driving it. */
 function check(id: "slow" | "failed" | "last", exitCode = 0): ToolCall {
@@ -21,18 +19,15 @@ function check(id: "slow" | "failed" | "last", exitCode = 0): ToolCall {
 /** Checks one model-visible outcome per handle, independently of callback wording or order. */
 function expectOutcomes(
 	outcomes: string[] | undefined,
-	expected: [string, string, RegExp?][],
+	expected: [string, string][],
 ) {
 	expect(outcomes).toHaveLength(expected.length);
-	for (const [id, handle, status] of expected) {
+	for (const [id, handle] of expected) {
 		const matches = outcomes?.filter((text) =>
 			text.split("\n").includes(`rpc-bg-result-${id}`),
 		);
 		expect(matches).toHaveLength(1);
 		expect(matches?.[0]).toContain(handle);
-		if (status !== undefined) {
-			expect(matches?.[0]).toMatch(status);
-		}
 	}
 }
 
@@ -87,12 +82,34 @@ for (const [mode, child] of [
 			expect(outcomes).toHaveLength(5);
 			expect(outcomes.slice(0, 2)).toEqual([[], []]);
 			expect(new Set([slow, failed, last]).size).toBe(3);
-			const first: [string, string, RegExp?][] = [
+			const first: [string, string][] = [
 				["slow", slow],
-				["failed", failed, exitSeven],
+				["failed", failed],
 			];
 			expectOutcomes(outcomes[2], first);
 			expectOutcomes(outcomes[4], [...first, ["last", last]]);
+
+			const history = await probe.request({ type: "get_messages" });
+			if (history.command !== "get_messages") {
+				throw new Error("Expected RPC message history");
+			}
+			const results = history.data.messages.filter(
+				(message) =>
+					message.role === "custom" &&
+					message.customType === BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+			);
+			expect(results).toHaveLength(3);
+			for (const [taskId, status] of [
+				[slow, "completed"],
+				[failed, "failed"],
+				[last, "completed"],
+			] as const) {
+				expect(results).toContainEqual(
+					expect.objectContaining({
+						details: expect.objectContaining({ taskId, status }),
+					}),
+				);
+			}
 		} finally {
 			await probe.close();
 		}
@@ -153,7 +170,7 @@ for (const [mode, child] of [
 					history.data.messages.some(
 						(message) =>
 							message.role === "custom" &&
-							message.customType === "background-task-result",
+							message.customType === BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
 					),
 			).toBe(false);
 			expect(probe.settlements().map(({ aborted }) => aborted)).toEqual([

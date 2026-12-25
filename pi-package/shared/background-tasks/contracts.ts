@@ -107,6 +107,30 @@ export interface BackgroundTaskResultDetails {
 	readonly error?: string;
 }
 
+/** Builds the shared result message without deciding when or how to deliver it. */
+export function buildCallbackPayload(
+	task: Pick<BackgroundTaskResultDetails, "taskId" | "toolName" | "label">,
+	settlement: BackgroundTaskSettlement,
+) {
+	const details: BackgroundTaskResultDetails = {
+		taskId: task.taskId,
+		toolName: task.toolName,
+		label: task.label,
+		status: settlement.status,
+		durationMs: Math.max(0, settlement.durationMs),
+		...(settlement.summary === undefined
+			? {}
+			: { summary: settlement.summary }),
+		...(settlement.error === undefined ? {} : { error: settlement.error }),
+	};
+	return {
+		customType: BACKGROUND_TASK_RESULT_CUSTOM_TYPE,
+		content: settlement.content,
+		display: true,
+		details,
+	} as const;
+}
+
 /** Immutable snapshot of a single tracked task. */
 export interface BackgroundTaskSnapshot {
 	readonly taskId: string;
