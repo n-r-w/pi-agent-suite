@@ -102,8 +102,10 @@ export function resolveToolBackgroundConfig(
 	const toolOverride = Object.hasOwn(config.tools, toolName)
 		? config.tools[toolName]
 		: undefined;
+	// Queries return the answer directly unless background delivery is explicitly enabled.
+	const enabledByDefault = toolName !== "subagent_query";
 	return {
-		enabled: config.enabled && (toolOverride?.enabled ?? true),
+		enabled: config.enabled && (toolOverride?.enabled ?? enabledByDefault),
 		waitTimeoutSeconds:
 			toolOverride?.waitTimeoutSeconds ?? config.waitTimeoutSeconds,
 	};

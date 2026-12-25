@@ -4723,6 +4723,10 @@ function readOutcome(result: AgentToolResult<unknown> | undefined): unknown {
 }
 
 describe("M2 background wakeup, active count, query background, and wait detach", () => {
+	const queryBackgroundConfig = {
+		...DEFAULT_BACKGROUND_TASKS_CONFIG,
+		tools: { subagent_query: { enabled: true } },
+	};
 	function writeWorkerAgent(): void {
 		writeFileSync(
 			join(suiteDir, "agent-selection", "agents", "Worker.md"),
@@ -5105,7 +5109,7 @@ describe("M2 background wakeup, active count, query background, and wait detach"
 		});
 
 		const pi = createPiFake();
-		getOrCreateBackgroundTaskCoordinator(pi);
+		getOrCreateBackgroundTaskCoordinator(pi, { config: queryBackgroundConfig });
 		const ctx = {
 			...createContext(suiteDir, [], {
 				mode: "tui",
@@ -5459,7 +5463,7 @@ describe("M2 background wakeup, active count, query background, and wait detach"
 		const pi = createPiFake();
 		const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi, {
 			config: {
-				...DEFAULT_BACKGROUND_TASKS_CONFIG,
+				...queryBackgroundConfig,
 				waitTimeoutSeconds: 0.01,
 			},
 		});
@@ -5856,7 +5860,9 @@ describe("M2 background wakeup, active count, query background, and wait detach"
 				},
 			});
 			const pi = createPiFake();
-			const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi);
+			const bgCoordinator = getOrCreateBackgroundTaskCoordinator(pi, {
+				config: queryBackgroundConfig,
+			});
 			const listeners: Array<
 				(data: string) => { consume?: boolean } | undefined
 			> = [];
@@ -6395,7 +6401,10 @@ describe("M2 background wakeup, active count, query background, and wait detach"
 		getOrCreateBackgroundTaskCoordinator(pi, {
 			config: {
 				...DEFAULT_BACKGROUND_TASKS_CONFIG,
-				tools: { subagent_wait: { waitTimeoutSeconds: 0.01 } },
+				tools: {
+					...queryBackgroundConfig.tools,
+					subagent_wait: { waitTimeoutSeconds: 0.01 },
+				},
 			},
 		});
 		const printCtx = createContext(suiteRoot, [], { mode: "print" });
@@ -6614,11 +6623,42 @@ describe("M2 background wakeup, active count, query background, and wait detach"
 		}
 	});
 
+	test("interactive root exposes only foreground subagent_query parameters by default", async () => {
+		// Arrange
+		writeWorkerAgent();
+		const pi = createPiFake();
+		const ctx = createContext(suiteDir, [], { mode: "tui" });
+		getOrCreateBackgroundTaskCoordinator(pi);
+		await subagents(pi as unknown as ExtensionAPI);
+
+		try {
+			// Act
+			await pi.emit(
+				"session_start",
+				{ type: "session_start", reason: "startup" },
+				ctx,
+			);
+			const schema = getTool(pi, "subagent_query").parameters as unknown as {
+				readonly properties: Record<string, unknown>;
+			};
+
+			// Assert
+			expect(Object.keys(schema.properties).sort()).toEqual([
+				"question",
+				"sessionId",
+			]);
+		} finally {
+			await pi.emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+
 	test("selects mode-specific descriptions and schemas for interactive root vs child process", async () => {
 		writeWorkerAgent();
 		const tuiPi = createPiFake();
 		const tuiCtx = createContext(suiteDir, [], { mode: "tui" });
-		getOrCreateBackgroundTaskCoordinator(tuiPi);
+		getOrCreateBackgroundTaskCoordinator(tuiPi, {
+			config: queryBackgroundConfig,
+		});
 		await subagents(tuiPi as unknown as ExtensionAPI);
 		await tuiPi.emit(
 			"session_start",

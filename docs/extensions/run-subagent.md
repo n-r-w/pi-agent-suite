@@ -481,16 +481,20 @@ Each owner can have at most one active wait. When eligible waits overlap, one be
 
 ### `subagent_query`
 
-Asks one auxiliary model a focused question using a directly owned saved child conversation.
+Asks one auxiliary model a focused question using a directly owned saved child conversation. By default, the tool waits for the answer and returns it directly.
+
+The `background` and `wait_seconds` parameters are available only in the interactive root TUI when `tools.subagent_query.enabled` is explicitly set to `true` in the [background-tools configuration](background-tools.md#configuration) and background execution is enabled globally.
 
 | Name | Required | Type or shape | Meaning |
 | --- | --- | --- | --- |
 | `sessionId` | Yes | Positive integer | Owner-local ID of one direct child. |
 | `question` | Yes | String containing at least one non-whitespace Unicode code point | Question XML-escaped and appended after the saved conversation inside one `<question>...</question>` block. |
-| `background` | No | Boolean | In a non-child root session, runs the query immediately in the background and returns a task handle. |
-| `wait_seconds` | No | Non-negative finite number | In a non-child root session, overrides the foreground wait threshold from `background-tools` (`0` runs immediately in the background). |
+| `background` | No | Boolean | Runs the query immediately in the background and returns a task handle. |
+| `wait_seconds` | No | Non-negative finite number | Overrides the foreground wait threshold from `background-tools` (`0` runs immediately in the background). |
 
-A successful call returns only the auxiliary model's answer as tool-result text. In a non-child root session with [background-tools](background-tools.md) enabled for `subagent_query`, exceeding the wait threshold, passing `background: true` or `wait_seconds: 0`, or pressing `Ctrl+B` returns a backgrounded handle and delivers the answer or failure later via a `background-task-result` callback; child and worker processes bypass backgrounding synchronously. For an immediate background launch, the tool-result text contains only the task ID as JSON (`{"taskId":"bg-1"}`). The callback header includes both this task ID and the child session ID, so multiple questions to the same child can finish in any order. The default tool shell shows the pending question as a bounded plain-text preview or a complete expanded Markdown section. After completion, the collapsed view shows the elapsed time, clips the normalized question to one visual row without wrapping, and bounds the plain-text answer preview. The expanded view shows the complete question and answer as separate Markdown sections.
+With background queries enabled, exceeding the wait threshold, passing `background: true` or `wait_seconds: 0`, or pressing `Ctrl+B` returns a backgrounded handle and delivers the answer or failure later via a `background-task-result` callback; child and worker processes bypass backgrounding synchronously. For an immediate background launch, the tool-result text contains only the task ID as JSON (`{"taskId":"bg-1"}`). The callback header includes both this task ID and the child session ID, so multiple questions to the same child can finish in any order.
+
+The default tool shell shows the pending question as a bounded plain-text preview or a complete expanded Markdown section. After completion, the collapsed view shows the elapsed time, clips the normalized question to one visual row without wrapping, and bounds the plain-text answer preview. The expanded view shows the complete question and answer as separate Markdown sections.
 
 The operation does not start, steer, wait for, resume, stop, or invoke the child agent. It reads one saved root-to-leaf branch through Pi's public `SessionManager`, validates every entry, applies only `context-projection` replacements persisted in that branch, appends one XML-escaped `<question>...</question>` block, and sends no tools to the auxiliary model. The child system prompt and general calling-agent project context are not copied. When the `knowledge` extension resolves applicable stored knowledge, the query system context includes its `<knowledge>` block.
 
