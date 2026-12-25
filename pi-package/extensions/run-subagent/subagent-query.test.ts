@@ -20,6 +20,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { AGENT_SUITE_DIR_ENV } from "../../shared/agent-suite-storage";
+import { DEFAULT_BACKGROUND_TASKS_CONFIG } from "../../shared/background-tasks/config";
 import { getOrCreateBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator";
 import { publishRuntimeProjectedReplacements } from "../../shared/context-projection";
 import { registerKnowledgeContextRuntime } from "../../shared/knowledge-runtime";
@@ -436,6 +437,7 @@ describe("executeSubagentQuery", () => {
 	});
 
 	test("identifies concurrent background queries in out-of-order answers and failures", async () => {
+		// Arrange
 		const pi = createPi();
 		const sentMessages: Array<{
 			readonly content: unknown;
@@ -456,7 +458,12 @@ describe("executeSubagentQuery", () => {
 				on: (event: string, handler: unknown) => () => void;
 			}
 		).on = () => () => {};
-		getOrCreateBackgroundTaskCoordinator(pi);
+		getOrCreateBackgroundTaskCoordinator(pi, {
+			config: {
+				...DEFAULT_BACKGROUND_TASKS_CONFIG,
+				tools: { subagent_query: { enabled: true } },
+			},
+		});
 
 		const query = (
 			toolCallId: string,
@@ -477,6 +484,8 @@ describe("executeSubagentQuery", () => {
 				runQuery,
 			});
 		const pending = Promise.withResolvers<never>();
+
+		// Act
 		const failure = await query("first", () => pending.promise);
 		const answer = await query("second", async () => ({
 			content: [{ type: "text", text: "Detailed answer line 1\nLine 2" }],
@@ -485,6 +494,7 @@ describe("executeSubagentQuery", () => {
 		pending.reject(new Error("query failed"));
 		await new Promise((resolve) => setTimeout(resolve, 0));
 
+		// Assert
 		expect(sentMessages).toHaveLength(2);
 		for (const [index, handle] of [answer, failure].entries()) {
 			const notice = handle.content[0];

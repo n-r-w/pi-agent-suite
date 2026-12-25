@@ -64,6 +64,22 @@ describe("background-tasks config", () => {
 		});
 	});
 
+	test("subagent_query needs an explicit opt-in even when a timeout is configured", () => {
+		// Arrange
+		const config = {
+			...DEFAULT_BACKGROUND_TASKS_CONFIG,
+			tools: { subagent_query: { waitTimeoutSeconds: 5 } },
+		};
+
+		// Act
+		const query = resolveToolBackgroundConfig(config, "subagent_query");
+		const bash = resolveToolBackgroundConfig(config, "bash");
+
+		// Assert
+		expect(query).toEqual({ enabled: false, waitTimeoutSeconds: 5 });
+		expect(bash.enabled).toBe(true);
+	});
+
 	test("reads valid overrides from PI_AGENT_SUITE_DIR and resolves per-tool config safely", async () => {
 		writeConfigFile(
 			JSON.stringify({

@@ -734,6 +734,9 @@ describe("Tier 1: F2 Long-Running Package Tools Background Support", () => {
 			const observedToolLists: (readonly string[])[] = [];
 			await withSandbox(
 				{
+					backgroundToolsConfig: {
+						tools: { subagent_query: { enabled: true } },
+					},
 					onStreamCall: ({ callIndex, model, toolNames }) => {
 						observedToolLists.push(toolNames);
 						if (callIndex === 0) {
@@ -3082,6 +3085,9 @@ describe("Tier 2: F2 Boundary, Corner & Negative Cases", () => {
 		async () => {
 			await withSandbox(
 				{
+					backgroundToolsConfig: {
+						tools: { subagent_query: { enabled: true } },
+					},
 					enableConsultAdvisor: true,
 					enableMcp: true,
 					onStreamCall: ({ callIndex, model }) => {

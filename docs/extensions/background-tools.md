@@ -21,6 +21,8 @@ If `PI_AGENT_SUITE_DIR` is set and non-empty, the config file is `$PI_AGENT_SUIT
 
 If the config file is missing, the extension is enabled with its defaults.
 
+`subagent_query` waits for the answer by default. To allow background queries in the interactive root TUI, set `tools.subagent_query.enabled` to `true`. Setting a timeout alone does not enable them.
+
 ### Full config example
 
 ```json
@@ -54,7 +56,7 @@ If the config file is missing, the extension is enabled with its defaults.
 | `shortcutHintDelaySeconds` | No | Finite number from `0` to `2147483` | `5` | Time a task must spend in the foreground before the shortcut hint appears. Set to `0` to show the hint immediately. The shortcut works before the hint appears. |
 | `abortOnEscape` | No | Boolean | `true` | Aborts running background tasks and suppresses their pending callbacks when the agent run ends via `Escape` / abort. |
 | `tools` | No | Object keyed by non-empty tool name | `{}` | Per-tool overrides. |
-| `tools.<toolName>.enabled` | No | Boolean | Inherited from `enabled` | Enables or disables backgrounding for a specific tool (effective state requires both top-level `enabled` and the tool override to be `true`). |
+| `tools.<toolName>.enabled` | No | Boolean | `false` for `subagent_query`, `true` otherwise | Enables or disables backgrounding for a specific tool (effective state requires both top-level `enabled` and the tool override to be `true`). |
 | `tools.<toolName>.waitTimeoutSeconds` | No | Finite number from `0` to `2147483` | Inherited from `waitTimeoutSeconds` | Overrides the automatic foreground wait threshold in seconds for a specific tool. |
 
 When background execution is disabled for a tool, its schema omits the extension’s `background` and `wait_seconds` arguments. Generated MCP tools keep arguments defined by their server.
@@ -96,7 +98,7 @@ RPC and print modes do not construct or publish the status panel row.
 
 ## Shortcut and TUI rendering
 
-- **`Ctrl+B` shortcut**: Handled via `ctx.ui.onTerminalInput` rather than `pi.registerShortcut` so Pi does not emit a startup `[Extension issues]` conflict warning against the editor's built-in `cursorLeft` binding. The shortcut triggers only when no UI prompt modal is open, the event is not a key release, `matchesKey(data, shortcut)` matches, and at least one foreground backgroundable task (including `subagent_query`, or `subagent_wait` when active) is active. When idle, `Ctrl+B` passes through as normal cursor movement.
+- **`Ctrl+B` shortcut**: Handled via `ctx.ui.onTerminalInput` rather than `pi.registerShortcut` so Pi does not emit a startup `[Extension issues]` conflict warning against the editor's built-in `cursorLeft` binding. The shortcut triggers only when no UI prompt modal is open, the event is not a key release, `matchesKey(data, shortcut)` matches, and at least one foreground backgroundable task (including `subagent_query` when opted in, or `subagent_wait` when active) is active. When idle, `Ctrl+B` passes through as normal cursor movement.
 - **Tool call badges**: `bash`, `convene_council`, `consult_advisor`, `describe_image`, and generated MCP tools display `[background]` (for `background: true` or `wait_seconds: 0`) or `(wait <N>s)` in `renderCall`. The shortcut hint appears only in the status panel, not in tool cards.
 - **`background-task-result` message renderer**: Renders inside a themed `Box` (`toolSuccessBg` for `completed`, `toolErrorBg` for `failed` or `aborted`) with semantic status icons (`✓` for `completed`, `■` for `aborted`, `✗` for `failed`), task ID, tool name, duration, and label. The compact header uses one row and clips the task label only when it does not fit. `Ctrl+O` shows the full label, wrapped to the available width. Compact mode wraps the output to the terminal width and shows the first four screen lines (keeping text-only preview and showing an expand hint when images or extra lines are present). Expanded mode (`Ctrl+O`) renders the full output as Markdown and displays any attached images inline below the box (respecting terminal capabilities and `terminal.showImages` / `terminal.imageWidthCells`, or falling back to readable `[mimeType]` text descriptions when disabled or unsupported).
 
