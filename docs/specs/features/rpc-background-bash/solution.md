@@ -10,7 +10,7 @@ Keep RPC lifetime management local to the background-tools extension. Reuse its 
 
 ### Admission
 
-- At session start use Pi mode, not UI availability or process ancestry, and existing config resolution. Root and marked child RPC use the same explicit-only schema when enabled. Leave native tool selection, active policy and child isolation intact. Reject unsupported wait overrides or unavailable explicit execution before spawning. Only admit work during a live low-level run.
+- At session start use Pi mode, not UI availability or process ancestry, and existing config resolution. Root and marked child RPC use the same explicit-only schema when enabled. Leave native tool selection, active policy and child isolation intact. In a child, wrap only Pi's built-in bash; never displace an existing custom shell provider. Reject unsupported wait overrides or unavailable explicit execution before spawning. Only admit work during a live low-level run.
 - Keep the existing foreground path. Route explicit RPC launches to a session-local owner. Return a unique task handle immediately. Reuse Pi's native bash timeout, truncation and process-tree cancellation. Describe the lifetime to the model in the RPC tool definition, not through global instructions.
 
 ### Execution and delivery

@@ -9,6 +9,7 @@ import {
 	type CustomEntryDraft,
 	createBashToolDefinition,
 	createEventBus,
+	createSyntheticSourceInfo,
 	type ExtensionAPI,
 	type ExtensionContext,
 	type ExtensionToolContext,
@@ -108,13 +109,19 @@ function createFakeExtensionHost(options?: {
 		{ readonly handler: (args: string, ctx: ExtensionContext) => Promise<void> }
 	>();
 	let activeTools: string[] = [];
-	if (options?.nativeBash) {
-		tools.set(
-			"bash",
-			createBashToolDefinition(process.cwd()) as ToolDefinition,
-		);
+	const nativeBash = options?.nativeBash
+		? (createBashToolDefinition(process.cwd()) as ToolDefinition)
+		: undefined;
+	if (nativeBash) {
+		tools.set("bash", nativeBash);
 		activeTools.push("bash");
 	}
+	const nativeSource = createSyntheticSourceInfo("builtin:bash", {
+		source: "builtin",
+	});
+	const extensionSource = createSyntheticSourceInfo("<inline:test>", {
+		source: "inline",
+	});
 	const renderers = new Map<string, MessageRenderer<unknown>>();
 	const sentMessages: Array<{
 		readonly message: unknown;
@@ -161,6 +168,7 @@ function createFakeExtensionHost(options?: {
 				name: tool.name,
 				description: tool.description,
 				parameters: tool.parameters,
+				sourceInfo: tool === nativeBash ? nativeSource : extensionSource,
 			})),
 		registerMessageRenderer(
 			customType: string,
@@ -1403,6 +1411,85 @@ describe("background-tools extension", () => {
 			});
 		}
 	}
+
+	test.each([
+		{ enabled: true },
+		{ enabled: false },
+	])("marked child RPC preserves non-builtin bash (background enabled: $enabled)", async ({
+		enabled,
+	}) => {
+		// A provider's foreground shell must remain the execution boundary regardless of settings.
+		// Arrange
+		writeSuiteConfig({ tools: { bash: { enabled } } });
+		const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
+		const localShell = jest.fn(async () => ({ exitCode: 0 }));
+		backgroundTools(host.pi, {
+			env: { [CHILD_AGENT_PROCESS_ENV]: "1" },
+			bashOperations: { exec: localShell },
+		});
+		const guestBash: ToolDefinition = {
+			...(createBashToolDefinition(host.ctx.cwd) as ToolDefinition),
+			async execute() {
+				return {
+					content: [{ type: "text", text: "guest result" }],
+					details: undefined,
+				};
+			},
+		};
+		host.pi.registerTool(guestBash);
+
+		// Act
+		await host.emitLifecycle("session_start", { type: "session_start" });
+		const result = await host.tools
+			.get("bash")
+			?.execute("fg", { command: "check" }, undefined, undefined, host.ctx);
+
+		// Assert
+		expect(result?.content).toEqual([{ type: "text", text: "guest result" }]);
+		expect(localShell).not.toHaveBeenCalled();
+	});
+
+	test("marked child RPC refreshes its previous bash registration on session start", async () => {
+		// A previously admitted native shell can gain background execution after a config change.
+		// Arrange
+		writeSuiteConfig({ tools: { bash: { enabled: false } } });
+		const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
+		backgroundTools(host.pi, {
+			env: { [CHILD_AGENT_PROCESS_ENV]: "1" },
+			bashOperations: { exec: async () => ({ exitCode: 0 }) },
+		});
+		await host.emitLifecycle("session_start", { type: "session_start" });
+		const disabledBash = host.tools.get("bash");
+		writeSuiteConfig({ tools: { bash: { enabled: true } } });
+
+		// Act
+		await host.emitLifecycle("session_start", { type: "session_start" });
+		const { signal } = new AbortController();
+		await host.emitLifecycle(
+			"agent_start",
+			{ type: "agent_start" },
+			{ signal },
+		);
+		const result = await host.tools
+			.get("bash")
+			?.execute(
+				"bg",
+				{ command: "check", background: true },
+				signal,
+				undefined,
+				{ ...host.ctx, signal },
+			);
+
+		// Assert
+		expect(disabledBash?.parameters).not.toHaveProperty(
+			"properties.background",
+		);
+		expect(result?.structuredContent).toMatchObject({
+			backgrounded: true,
+			task_id: expect.any(String),
+		});
+		await host.emitLifecycle("session_shutdown", { type: "session_shutdown" });
+	});
 
 	test("marked child RPC does not register bash when Pi does not offer it", async () => {
 		// The child override cannot create new shell availability.

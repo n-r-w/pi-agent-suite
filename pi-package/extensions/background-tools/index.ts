@@ -56,7 +56,7 @@ interface ExtensionRuntimeState {
 	readonly rpcTasks: RpcBashTasks;
 	/** Root's shared coordinator for the existing interactive path. */
 	coordinator: BackgroundTaskCoordinator | undefined;
-	/** Last registered bash schema, absent before a child override. */
+	/** Last bash mode registered by this extension; unset before child admission. */
 	bashMode: BashBackgroundMode | undefined;
 	/** Active presentation row when terminal controls are enabled. */
 	statusRowHandle: SessionStatusRowHandle | undefined;
@@ -163,11 +163,7 @@ async function handleSessionStartLifecycle(
 	const epoch = ++state.lifecycleEpoch;
 	state.rpcTasks.clear();
 	const rpc = ctx.mode === "rpc";
-	// Never add bash to a child catalog that did not have it.
-	if (
-		isChild &&
-		(!rpc || !pi.getAllTools().some(({ name }) => name === "bash"))
-	) {
+	if (isChild && (!rpc || !canRegisterChildBash(pi, state.bashMode))) {
 		return;
 	}
 
@@ -208,6 +204,21 @@ async function handleSessionStartLifecycle(
 			attachSessionUiBindings(pi, ctx, activeCoordinator, state);
 		}
 	}
+}
+
+/** Allows a child to wrap Pi's core bash or refresh its own existing registration. */
+function canRegisterChildBash(
+	pi: ExtensionAPI,
+	registeredMode: BashBackgroundMode | undefined,
+): boolean {
+	const bash = pi.getAllTools().find(({ name }) => name === "bash");
+	// Pi reports our override as an extension tool after first admission.
+	return (
+		bash !== undefined &&
+		(registeredMode !== undefined ||
+			(bash.sourceInfo.source === "builtin" &&
+				bash.sourceInfo.path === "builtin:bash"))
+	);
 }
 
 /** Keeps the interactive control tool out of other modes. */

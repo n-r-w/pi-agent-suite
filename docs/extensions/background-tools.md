@@ -82,7 +82,7 @@ For `bash`:
 
 ## RPC bash
 
-In root and child RPC sessions that load this extension and allow `bash`, the model can request:
+In root and child RPC sessions that load this extension and allow Pi's built-in `bash`, the model can request:
 
 ```json
 { "command": "bun run typecheck", "background": true, "timeout": 120 }
@@ -90,6 +90,7 @@ In root and child RPC sessions that load this extension and allow `bash`, the mo
 
 The call returns a `task_id` immediately so the agent can do other work. Pi delivers each command's output or failure with that ID in the same RPC run. Results already available after tool calls can reach the next model request. If the agent finishes first, Pi waits for the remaining commands and lets the agent act on their results before `agent_settled`. This also covers new commands started while processing earlier results. An unrecovered model error does not trigger a retry for result delivery.
 
+- If a child already uses a different bash provider, it keeps that provider and its execution environment. This extension does not add background support to it.
 - Without `background: true`, bash waits normally. Global and per-bash enablement apply. RPC does not offer `wait_seconds`, timer-based detachment or interactive task controls. The interactive `deliverAs` and `abortOnEscape` settings do not govern RPC commands.
 - A managed command holds the run open until it ends, times out or is cancelled. Pi never classifies commands by name or age. If a process should outlive the request, the agent must launch it independently rather than rely on this flag.
 - RPC `abort` stops outstanding managed shells and drops pending results without waking the model. This also applies if an extension aborts the run before a separate recovery prompt. Already delivered results remain in history.
