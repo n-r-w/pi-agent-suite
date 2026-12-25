@@ -224,7 +224,7 @@ function renderBashBackgroundResult(input: {
 function buildBashDescription(base: string, mode: BashBackgroundMode): string {
 	switch (mode) {
 		case "rpc":
-			return `${base} Set background=true to return a handle immediately while you work on independent tasks. The result arrives before this RPC run settles; use timeout to limit the shell runtime.`;
+			return `${base} Set background=true to run a command while you continue independent work. Background command results are delivered automatically. When only these results are needed to proceed, end your turn. You will resume automatically with the results, without further user input. Use timeout to limit the shell runtime.`;
 		case "interactive":
 			return `${base} Optionally set background=true to run immediately in the background, or wait_seconds to move to the background after waiting that many seconds.`;
 		default:
@@ -243,7 +243,7 @@ function buildBashParametersSchema(
 			Type.Boolean({
 				description:
 					mode === "rpc"
-						? "Run immediately in the background. Return a handle now and deliver the result in this RPC run before settlement."
+						? "Run the command in the background and return its task ID immediately."
 						: "Run the command immediately in the background and return a task handle; the final result arrives later as a callback message.",
 			}),
 		),
