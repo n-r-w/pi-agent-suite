@@ -1,20 +1,24 @@
 import { expect } from "bun:test";
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ToolCall } from "@earendil-works/pi-ai";
 import type {
 	AgentSessionEvent,
 	RpcCommand,
+	RpcExtensionUIRequest,
 	RpcResponse,
 } from "@earendil-works/pi-coding-agent";
+import type { RpcBackgroundSnapshot } from "../../pi-package/shared/background-tasks/rpc-contracts.ts";
 import { withChildAgentProcessMarker } from "../../pi-package/shared/child-agent-environment";
+import type { RpcBackgroundModelTurn } from "../fixtures/rpc-background-bash-provider.ts";
 import { waitForPolicy } from "./native-mcp-policy-process";
 import { createTempDir } from "./temp-dir";
 
-/** Pinned CLI and the two extensions loaded explicitly by the probe. */
+/** Pinned CLI and extension entrypoints used by the probe. */
 const repository = join(import.meta.dir, "../..");
-const cli = join(repository, "node_modules/.bin/pi");
+const cli =
+	Bun.env["PI_TEST_RPC_BACKGROUND_BASH_CLI"] ??
+	join(repository, "node_modules/.bin/pi");
 const provider = join(
 	repository,
 	"test/fixtures/rpc-background-bash-provider.ts",
@@ -41,11 +45,16 @@ export function alive(pid: number): boolean {
 	}
 }
 
+/** Whether the managed fixture or background-tools first creates the owner. */
+type ManagedOrder = "before" | "after";
+
 /** Starts Pi without inheriting user configuration or credentials. */
 function spawnPi(
 	directory: string,
 	child: boolean,
+	managed?: ManagedOrder,
 ): ChildProcessWithoutNullStreams {
+	const fixture = ["-e", join(directory, "managed-fixture.ts")];
 	const environment = {
 		PATH: Bun.env["PATH"] ?? "/usr/bin:/bin",
 		HOME: directory,
@@ -70,8 +79,10 @@ function spawnPi(
 			"--no-extensions",
 			"-e",
 			join(directory, "provider.ts"),
+			...(managed === "before" ? fixture : []),
 			"-e",
 			extension,
+			...(managed === "after" ? fixture : []),
 			"--provider",
 			"rpc-background-fixture",
 			"--model",
@@ -89,13 +100,14 @@ function spawnPi(
 
 /** Collects wire records split on LF, including records that straddle stream chunks. */
 function collectRecords(stdout: ChildProcessWithoutNullStreams["stdout"]) {
-	const records: (AgentSessionEvent | RpcResponse)[] = [];
+	const records: (AgentSessionEvent | RpcResponse | RpcExtensionUIRequest)[] =
+		[];
 	let remainder = "";
 	stdout.setEncoding("utf8").on("data", (text: string) => {
 		const lines = (remainder + text).split("\n");
 		remainder = lines.pop() ?? "";
 		for (const line of lines) {
-			records.push(JSON.parse(line) as AgentSessionEvent | RpcResponse);
+			records.push(JSON.parse(line));
 		}
 	});
 	return records;
@@ -166,15 +178,55 @@ function connect(proc: ChildProcessWithoutNullStreams) {
 	};
 }
 
+/** Reads a fixture milestone if the child has published it. */
+function readFixture(directory: string, name: string): string {
+	const path = join(directory, name);
+	return existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
+/** Filters managed snapshots from other RPC notifications. */
+function readProgress(
+	records: ReturnType<typeof collectRecords>,
+): RpcBackgroundSnapshot[] {
+	return records.flatMap((record) => {
+		if (
+			record.type !== "extension_ui_request" ||
+			record.method !== "notify" ||
+			!record.message.startsWith("{")
+		) {
+			return [];
+		}
+		const state = JSON.parse(record.message) as RpcBackgroundSnapshot & {
+			kind: string;
+		};
+		return state.kind === "fixture-progress" ? [state] : [];
+	});
+}
+
+/** Checks the structured shell launch receipt and extracts its correlation key. */
+function launchHandle(
+	event: ReturnType<typeof collectRecords>[number],
+): string {
+	if (event.type !== "tool_execution_end") {
+		throw new Error("Expected tool result");
+	}
+	const data = (
+		event.result as {
+			structuredContent?: { backgrounded?: boolean; task_id?: string };
+		}
+	).structuredContent;
+	expect(event.isError).toBe(false);
+	expect(data?.backgrounded).toBe(true);
+	expect(data?.task_id).toBeString();
+	return data?.task_id ?? "";
+}
+
 /** Exposes the shell, provider and settlement milestones used by the scenarios. */
 function observe(
 	directory: string,
 	{ records, request, wait }: ReturnType<typeof connect>,
 ) {
-	const read = (name: string) => {
-		const path = join(directory, name);
-		return existsSync(path) ? readFileSync(path, "utf8") : "";
-	};
+	const read = (name: string) => readFixture(directory, name);
 	const settlements = () =>
 		records.filter((record) => record.type === "agent_settled");
 	const toolResult = (id: string) =>
@@ -182,18 +234,35 @@ function observe(
 			(record) =>
 				record.type === "tool_execution_end" && record.toolCallId === id,
 		);
+	const modelInputs = () =>
+		read("model-outcomes.jsonl")
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line) as { outcomes: string[]; users: number });
+	const progress = () => readProgress(records);
 	return {
 		settlements,
+		progress,
+		waitForProgress: (waiting: boolean, commands: number, after = 0) =>
+			wait(`progress waiting=${waiting} commands=${commands}`, () =>
+				progress()
+					.slice(after)
+					.find(
+						(state) => state.waiting === waiting && state.commands === commands,
+					),
+			),
+		waitForRetry: () =>
+			wait("provider retry", () =>
+				records.find(({ type }) => type === "auto_retry_start"),
+			),
+		waitForModelInput: (turn: number) =>
+			wait(`model input ${turn}`, () => modelInputs()[turn - 1]),
 		async pending() {
 			const state = await request({ type: "get_state" });
 			return state.command === "get_state" && state.data.isStreaming;
 		},
-		outcomes: () =>
-			read("model-outcomes.jsonl")
-				.trim()
-				.split("\n")
-				.filter(Boolean)
-				.map((line) => JSON.parse(line) as string[]),
+		outcomes: () => modelInputs().map(({ outcomes }) => outcomes),
 		waitForEnd: (turn: number) =>
 			wait(`low-level end after request ${turn}`, () =>
 				Number(read("low-level-end")) === turn ? true : undefined,
@@ -215,25 +284,49 @@ function observe(
 					: undefined;
 			}),
 		async handle(id: string) {
-			const event = await wait(`${id} bash launch`, () => toolResult(id));
-			if (event.type !== "tool_execution_end") {
-				throw new Error("Expected tool result");
-			}
-			const data = (
-				event.result as {
-					structuredContent?: { backgrounded?: boolean; task_id?: string };
-				}
-			).structuredContent;
-			expect(event.isError).toBe(false);
-			expect(data?.backgrounded).toBe(true);
-			expect(data?.task_id).toBeString();
-			return data?.task_id ?? "";
+			return launchHandle(
+				await wait(`${id} bash launch`, () => toolResult(id)),
+			);
 		},
 	};
 }
 
+/** Loads the standalone artifact separately from the package copy, as Subfleet does. */
+function prepareManagedFixture(directory: string): void {
+	const artifact = join(directory, "rpc-coordinator.mjs");
+	const result = Bun.spawnSync(
+		[
+			process.execPath,
+			"run",
+			"scripts/build-rpc-coordinator.ts",
+			"--out",
+			artifact,
+		],
+		{ cwd: repository, stdout: "pipe", stderr: "pipe" },
+	);
+	if (result.exitCode !== 0) {
+		throw new Error(result.stderr.toString());
+	}
+	const fixture = join(repository, "test/fixtures/rpc-background-managed.ts");
+	writeFileSync(
+		join(directory, "managed-fixture.ts"),
+		`import { registerManagedRpcFixture } from ${JSON.stringify(fixture)};\nimport { getOrCreateRpcBackgroundCoordinator } from "./rpc-coordinator.mjs";\nexport default (pi) => registerManagedRpcFixture(pi, getOrCreateRpcBackgroundCoordinator);`,
+	);
+	mkdirSync(join(directory, "agent"));
+	writeFileSync(
+		join(directory, "agent/settings.json"),
+		JSON.stringify({
+			retry: { enabled: true, baseDelayMs: 10, maxRetries: 1 },
+		}),
+	);
+}
+
 /** Drives one real Pi RPC session and keeps its shell gates and files isolated. */
-export function startProbe(child: boolean, plan: ToolCall[][]) {
+export function startProbe(
+	child: boolean,
+	plan: RpcBackgroundModelTurn[],
+	managed?: ManagedOrder,
+) {
 	const temp = createTempDir("rpc-background-bash-");
 	const file = (name: string) => join(temp.path, name);
 	const release = (id: string) => writeFileSync(file(`${id}.release`), "");
@@ -242,7 +335,17 @@ export function startProbe(child: boolean, plan: ToolCall[][]) {
 		file("provider.ts"),
 		`export { rpcBackgroundBashProvider as default } from ${JSON.stringify(provider)};`,
 	);
-	const rpc = connect(spawnPi(temp.path, child));
+	const rpc = (() => {
+		try {
+			if (managed) {
+				prepareManagedFixture(temp.path);
+			}
+			return connect(spawnPi(temp.path, child, managed));
+		} catch (error) {
+			temp.remove();
+			throw error;
+		}
+	})();
 	return {
 		...observe(temp.path, rpc),
 		request: rpc.request,
@@ -250,8 +353,14 @@ export function startProbe(child: boolean, plan: ToolCall[][]) {
 		expired: (id: string) => existsSync(file(`${id}.expired`)),
 		async close() {
 			try {
-				for (const call of plan.flat()) {
-					release(call.id);
+				for (const turn of plan) {
+					if (Array.isArray(turn)) {
+						for (const call of turn) {
+							release(call.id);
+						}
+					} else if (turn === "terminal-error") {
+						release(turn);
+					}
 				}
 			} finally {
 				await rpc.close();

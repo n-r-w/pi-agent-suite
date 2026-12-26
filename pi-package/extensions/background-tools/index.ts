@@ -52,7 +52,7 @@ export interface BackgroundToolsDependencies {
 interface ExtensionRuntimeState {
 	readonly runtimeEnv: NodeJS.ProcessEnv;
 	readonly dependencies: BackgroundToolsDependencies | undefined;
-	/** Isolated RPC owner, independent of TUI tasks and wakeups. */
+	/** RPC shell source, independent of TUI tasks and wakeups. */
 	readonly rpcTasks: RpcBashTasks;
 	/** Root's shared coordinator for the existing interactive path. */
 	coordinator: BackgroundTaskCoordinator | undefined;
@@ -98,13 +98,11 @@ export default function backgroundTools(
 		lifecycleEpoch: 0,
 	};
 
-	state.rpcTasks.bind(pi);
 	pi.on("session_start", async (_event, ctx) => {
 		await handleSessionStartLifecycle(pi, ctx, state, isChild);
 	});
 	pi.on("session_shutdown", () => {
 		state.lifecycleEpoch += 1;
-		state.rpcTasks.clear();
 		disposeUiBindings(state);
 		state.activeUiPromptDepth = 0;
 		state.coordinator?.handleSessionShutdown();
@@ -161,7 +159,6 @@ async function handleSessionStartLifecycle(
 	isChild: boolean,
 ): Promise<void> {
 	const epoch = ++state.lifecycleEpoch;
-	state.rpcTasks.clear();
 	const rpc = ctx.mode === "rpc";
 	if (isChild && (!rpc || !canRegisterChildBash(pi, state.bashMode))) {
 		return;
@@ -249,6 +246,9 @@ function registerBash(
 	state: ExtensionRuntimeState,
 	mode: BashBackgroundMode,
 ): void {
+	if (mode === "rpc") {
+		state.rpcTasks.attach(pi);
+	}
 	if (mode === state.bashMode) {
 		return;
 	}

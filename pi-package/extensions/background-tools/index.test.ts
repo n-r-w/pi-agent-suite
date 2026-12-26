@@ -35,6 +35,7 @@ import {
 	RUN_SUBAGENT_LIST_CHANNEL,
 } from "../../shared/background-tasks/contracts.ts";
 import { getBackgroundTaskCoordinator } from "../../shared/background-tasks/coordinator.ts";
+import { getOrCreateRpcBackgroundCoordinator } from "../../shared/background-tasks/rpc-coordinator.ts";
 import { CHILD_AGENT_PROCESS_ENV } from "../../shared/child-agent-environment.ts";
 import backgroundTools from "./index.ts";
 import { renderBackgroundTaskResult } from "./message-renderer.ts";
@@ -137,10 +138,15 @@ function createFakeExtensionHost(options?: {
 
 	const pi = {
 		events,
-		on(eventName: string, handler: EventHandler): void {
+		on(eventName: string, handler: EventHandler): () => void {
 			const list = handlers.get(eventName) ?? [];
 			list.push(handler);
 			handlers.set(eventName, list);
+			return () =>
+				handlers.set(
+					eventName,
+					(handlers.get(eventName) ?? []).filter((entry) => entry !== handler),
+				);
 		},
 		registerTool(tool: ToolDefinition): void {
 			tools.set(tool.name, tool);
@@ -192,6 +198,7 @@ function createFakeExtensionHost(options?: {
 		mode: options?.mode ?? "tui",
 		cwd: process.cwd(),
 		signal: undefined,
+		hasPendingMessages: () => false,
 		sessionManager: {
 			getBranch: () => [
 				{
@@ -1502,6 +1509,64 @@ describe("background-tools extension", () => {
 
 		// Assert
 		expect(host.tools.has("bash")).toBe(false);
+	});
+
+	test("managed RPC background Bash shares first-ready scheduling with another source", async () => {
+		// Arrange: keep a shell running while a delegated result becomes ready.
+		const host = createFakeExtensionHost({ mode: "rpc", nativeBash: true });
+		const coordinator = getOrCreateRpcBackgroundCoordinator(host.pi);
+		coordinator.selectManagedPolicy();
+		const shell = Promise.withResolvers<{ exitCode: number }>();
+		backgroundTools(host.pi, {
+			env: {},
+			bashOperations: { exec: () => shell.promise },
+		});
+		await host.emitLifecycle("session_start", { type: "session_start" });
+		const { signal } = new AbortController();
+		const ctx = { ...host.ctx, signal };
+		await host.emitLifecycle("agent_start", { type: "agent_start" }, ctx);
+		await host.tools
+			.get("bash")
+			?.execute(
+				"bg",
+				{ command: "check", background: true },
+				signal,
+				undefined,
+				ctx,
+			);
+		const subagent = coordinator.attach("subagent").open("id", {});
+		expect(subagent).toBeDefined();
+		const delegated = {
+			type: "custom_message",
+			customType: "test-delegation",
+			content: "result",
+			display: true,
+		} as const;
+		try {
+			// Act: record whether low-level end can finish before the shell does.
+			let ended = false;
+			const end = host
+				.emitLifecycle("agent_end", createAgentEndEvent("stop"), ctx)
+				.then(() => {
+					ended = true;
+				});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			const boundary = host.emitLifecycle(
+				"agent_before_settle",
+				{ outcome: "completed", entries: [], continue: false },
+				ctx,
+			);
+			subagent?.publish(delegated);
+			// Assert
+			expect(await boundary).toEqual({ entries: [delegated], continue: true });
+			expect(ended).toBe(true);
+			await end;
+		} finally {
+			shell.resolve({ exitCode: 0 });
+			await host.emitLifecycle("session_shutdown", {
+				type: "session_shutdown",
+			});
+		}
 	});
 
 	test("RPC abort cancels the live shell before the join and drops pending results", async () => {

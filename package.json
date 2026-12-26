@@ -4,6 +4,7 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
+		"build:rpc-coordinator": "bun run scripts/build-rpc-coordinator.ts",
 		"test": "bun test && cd remote-image-helper && go test ./...",
 		"typecheck": "tsc --noEmit",
 		"check": "biome check package.json pi-package/package.json tsconfig.json pi-package test scripts && test -z \"$(gofmt -l remote-image-helper/*.go)\" && cd remote-image-helper && go vet ./...",
