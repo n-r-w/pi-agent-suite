@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import { BACKGROUND_TASK_RESULT_CUSTOM_TYPE } from "../../pi-package/shared/background-tasks/contracts";
+import { FIXTURE_DELIVERY_FAILURE } from "../fixtures/rpc-background-managed";
 import { alive, startProbe } from "../support/rpc-background-bash-process";
 
 /** A gate that cannot hang the old synchronous tool, even if the test stops driving it. */
@@ -184,3 +185,204 @@ for (const [mode, child] of [
 		}
 	}, 25_000);
 }
+
+for (const order of ["before", "after"] as const) {
+	test(`managed RPC resumes on the first result with the managed extension loaded ${order} Bash`, async () => {
+		// Arrange
+		const probe = startProbe(
+			false,
+			[[check("slow"), check("failed", 7)], [], [], []],
+			order,
+		);
+		try {
+			await probe.request({ type: "prompt", message: "Run the fixture" });
+			const slow = await probe.handle("slow");
+			const failed = await probe.handle("failed");
+			const slowPid = await probe.waitForStart("slow");
+			await probe.waitForStart("failed");
+			await probe.waitForProgress(true, 2);
+			// Act
+			probe.release("failed");
+			const first = await probe.waitForModelInput(3);
+			// Assert: first result is model-visible without waiting for the slow shell.
+			expectOutcomes(first.outcomes, [["failed", failed]]);
+			expect(slowPid !== null && alive(slowPid)).toBe(true);
+			await probe.waitForProgress(true, 1);
+			probe.release("slow");
+			await probe.waitForSettlement(1);
+			expect(probe.outcomes()).toHaveLength(4);
+			expectOutcomes(probe.outcomes()[3], [
+				["failed", failed],
+				["slow", slow],
+			]);
+		} finally {
+			await probe.close();
+		}
+	}, 25_000);
+}
+
+test("managed RPC Steer leaves both commands running and resumes Pi immediately", async () => {
+	// Arrange
+	const probe = startProbe(
+		false,
+		[[check("slow"), check("failed", 7)], [], [], [], []],
+		"before",
+	);
+	try {
+		await probe.request({ type: "prompt", message: "Run the fixture" });
+		const slow = await probe.handle("slow");
+		const failed = await probe.handle("failed");
+		const pids = await Promise.all([
+			probe.waitForStart("slow"),
+			probe.waitForStart("failed"),
+		]);
+		await probe.waitForProgress(true, 2);
+		const beforeSteer = probe.progress().length;
+		// Act
+		await probe.request({ type: "steer", message: "Redirect the fixture" });
+		const steered = await probe.waitForModelInput(3);
+		// Assert: the extra user input arrived with no command results or cancelled shells.
+		expect(steered.users).toBe(2);
+		expect(steered.outcomes).toEqual([]);
+		expect(pids.every((pid) => pid !== null && alive(pid))).toBe(true);
+		await probe.waitForProgress(false, 2, beforeSteer);
+		await probe.waitForProgress(true, 2, beforeSteer);
+		probe.release("slow");
+		probe.release("failed");
+		await probe.waitForSettlement(1);
+		expectOutcomes(probe.outcomes().at(-1), [
+			["slow", slow],
+			["failed", failed],
+		]);
+	} finally {
+		await probe.close();
+	}
+}, 25_000);
+
+test("managed RPC keeps commands through native retry and delivers their result", async () => {
+	// Arrange
+	const probe = startProbe(
+		false,
+		[[check("slow")], "retryable-error", [], []],
+		"after",
+	);
+	try {
+		// Act
+		await probe.request({ type: "prompt", message: "Run the fixture" });
+		const slow = await probe.handle("slow");
+		const pid = await probe.waitForStart("slow");
+		await probe.waitForRetry();
+		await probe.waitForModelInput(3);
+		await probe.waitForProgress(true, 1);
+		// Assert: retry won over background waiting, and the original shell survived.
+		expect(pid !== null && alive(pid)).toBe(true);
+		probe.release("slow");
+		await probe.waitForSettlement(1);
+		expect(probe.outcomes()).toHaveLength(4);
+		expectOutcomes(probe.outcomes().at(-1), [["slow", slow]]);
+	} finally {
+		await probe.close();
+	}
+}, 25_000);
+
+test("managed RPC terminal model failure stops the shell before settlement", async () => {
+	// Arrange
+	const probe = startProbe(false, [[check("slow")], "terminal-error"], "after");
+	try {
+		// Act
+		await probe.request({ type: "prompt", message: "Run the fixture" });
+		await probe.handle("slow");
+		const pid = await probe.waitForStart("slow");
+		expect(pid !== null && alive(pid)).toBe(true);
+		probe.release("terminal-error");
+		const settled = await probe.waitForSettlement(1);
+		// Assert: no shell gate release, no replacement model call and no switch to waiting.
+		expect(settled.aborted).toBe(false);
+		expect(pid !== null && !alive(pid)).toBe(true);
+		expect(probe.expired("slow")).toBe(false);
+		expect(probe.progress().some(({ waiting }) => waiting)).toBe(false);
+		expect(probe.outcomes()).toEqual([[], []]);
+	} finally {
+		await probe.close();
+	}
+}, 25_000);
+
+test("managed RPC fatal delivery during tool execution interrupts Pi and reaps the sibling shell", async () => {
+	// Arrange: the extension holds tool execution open until the shell has started.
+	const probe = startProbe(false, [[check("slow")], []], "after", true);
+	try {
+		await probe.request({ type: "prompt", message: "Run the fixture" });
+		const pid = await probe.waitForStart("slow");
+		expect(pid !== null && alive(pid)).toBe(true);
+		// Act: trigger failure without releasing the command's shell gate or sending native abort.
+		await probe.request({
+			type: "prompt",
+			message: "/rpc-fixture-fail-delivery",
+		});
+		const settled = await probe.waitForSettlement(1);
+		// Assert: the SDK signal was already aborted when fail() returned in the tool handler.
+		expect(probe.outcomes()).toEqual([[]]);
+		expect(probe.records).toContainEqual(
+			expect.objectContaining({
+				type: "extension_ui_request",
+				method: "notify",
+				message: JSON.stringify({ kind: "fixture-fatal", nativeAborted: true }),
+			}),
+		);
+		expect(settled.aborted).toBe(true);
+		expect(pid !== null && !alive(pid)).toBe(true);
+		expect(probe.expired("slow")).toBe(false);
+		const errors = probe.records.filter(
+			({ type }) => type === "extension_error",
+		);
+		expect(errors).toHaveLength(1);
+		const error = errors[0];
+		expect(error).toMatchObject({
+			event: "agent_settled",
+			error: FIXTURE_DELIVERY_FAILURE,
+		});
+		if (error) {
+			expect(probe.records.indexOf(error)).toBeLessThan(
+				probe.records.indexOf(settled),
+			);
+		}
+	} finally {
+		await probe.close();
+	}
+}, 25_000);
+
+test("managed RPC paired abort and wake stops parked work without another model turn", async () => {
+	// Arrange
+	const probe = startProbe(
+		false,
+		[[check("slow"), check("last")], []],
+		"before",
+	);
+	try {
+		await probe.request({ type: "prompt", message: "Run the fixture" });
+		await probe.handle("slow");
+		await probe.handle("last");
+		const pids = await Promise.all([
+			probe.waitForStart("slow"),
+			probe.waitForStart("last"),
+		]);
+		await probe.waitForProgress(true, 2);
+		// Act: both requests are written before awaiting the native abort acknowledgement.
+		const [, wake] = await Promise.all([
+			probe.request({ type: "abort" }),
+			probe.request({ type: "prompt", message: "/rpc-fixture-wake" }),
+		]);
+		const settled = await probe.waitForSettlement(1);
+		// Assert
+		expect(wake).toMatchObject({
+			command: "prompt",
+			data: { disposition: "handled" },
+		});
+		expect(settled.aborted).toBe(true);
+		expect(pids.every((pid) => pid !== null && !alive(pid))).toBe(true);
+		expect(probe.expired("slow") || probe.expired("last")).toBe(false);
+		expect(probe.outcomes()).toEqual([[], []]);
+	} finally {
+		await probe.close();
+	}
+}, 25_000);

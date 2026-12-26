@@ -21,7 +21,7 @@ export function isCompletedAgentRun(event: AgentEndEvent): boolean {
 }
 
 /** Finds the latest assistant message because tool results can follow assistant turns. */
-function findLastAssistantMessage(
+export function findLastAssistantMessage(
 	event: AgentEndEvent,
 ): AssistantAgentMessage | undefined {
 	for (let index = event.messages.length - 1; index >= 0; index--) {

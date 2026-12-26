@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`background-tools` supports [managed bash within a Pi RPC run](#rpc-bash) and background tools with callback wakeup in an interactive root TUI session. In the interactive session:
+`background-tools` supports [background bash within a Pi RPC request](#rpc-bash) and background tools with callback wakeup in an interactive root TUI session. In the interactive session:
 
 - It initializes the per-session background task coordinator shared across `pi-package` extensions (`bash`, `subagent_query`, `convene_council`, `consult_advisor`, `describe_image`, generated MCP tools, and `subagent_wait` when called in a TUI session).
 - It wraps Pi's built-in `bash` tool with optional `background` and `wait_seconds` parameters, partial output preservation on transition.
@@ -90,13 +90,23 @@ In root and child RPC sessions that load this extension and allow Pi's built-in 
 { "command": "bun run typecheck", "background": true, "timeout": 120 }
 ```
 
-The call returns a `task_id` immediately so the agent can do other work. Pi delivers each command's output or failure with that ID in the same RPC run. Results already available after tool calls can reach the next model request. If the agent finishes first, Pi waits for the remaining commands and lets the agent act on their results before `agent_settled`. This also covers new commands started while processing earlier results. An unrecovered model error does not trigger a retry for result delivery.
+The call returns a `task_id` immediately so the agent can do other work. Pi delivers each command's output or failure with that ID in the same RPC request. Results already available after tool calls can reach the next model call. In standalone RPC, if the model finishes first, Pi waits for the remaining commands and delivers their results as a batch before `agent_settled`. This also covers new commands started while processing earlier results. An unrecovered model error does not trigger a retry for result delivery.
 
 - If a child already uses a different bash provider, it keeps that provider and its execution environment. This extension does not add background support to it.
 - Without `background: true`, bash waits normally. Global and per-bash enablement apply. RPC does not offer `wait_seconds`, timer-based detachment or interactive task controls. The interactive `deliverAs` and `abortOnEscape` settings do not govern RPC commands.
-- A managed command holds the run open until it ends, times out or is cancelled. Pi never classifies commands by name or age. If a process should outlive the request, the agent must launch it independently rather than rely on this flag.
-- RPC `abort` stops outstanding managed shells and drops pending results without waking the model. This also applies if an extension aborts the run before a separate recovery prompt. Already delivered results remain in history.
+- A background command keeps the request open until it ends, times out or is cancelled. Pi never classifies commands by name or age. If a process should outlive the request, the agent must launch it independently rather than rely on this flag.
+- In standalone RPC, `abort` stops outstanding shells and drops pending results without waking the model. This also applies if an extension aborts the run before a separate recovery prompt. Already delivered results remain in history.
 - Hosts continue to wait for `agent_settled`, not `agent_end`. No callback starts another run after settlement. The host's own RPC `bash` command and other model tools are unchanged.
+
+### Managed Subfleet chats
+
+A compatible Subfleet managed Pi extension and `background-tools` share one RPC coordinator, regardless of load order. When independent model work ends, the first available command or subagent result can resume the model without waiting for unfinished work. Accepted Steer also resumes the model without cancelling that work. Pi's native recovery takes precedence; a terminal model error stops outstanding commands before settlement. An older `background-tools` release that does not participate can still delay results by joining all commands.
+
+For first-result delivery in mixed chats, update both Subfleet and `background-tools` to compatible versions before starting a new chat. Standalone RPC and interactive sessions do not require a paired update.
+
+When stopping, replacing, or quitting a parked session, managed hosts must send native `abort` first, then immediately send the private wake command that calls the coordinator's `cancel()`, without awaiting the abort acknowledgement. Pi waits for idle before acknowledging abort or emitting shutdown.
+
+For integrations, `bun run build:rpc-coordinator --out <path>` writes a self-contained ESM coordinator with the MIT notice and source Git revision. Build from the pinned clean source revision when distributing it.
 
 ## Compact session status panel
 
