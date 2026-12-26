@@ -102,7 +102,9 @@ The call returns a `task_id` immediately so the agent can do other work. Pi deli
 
 A compatible Subfleet managed Pi extension and `background-tools` share one RPC coordinator, regardless of load order. When independent model work ends, the first available command or subagent result can resume the model without waiting for unfinished work. Accepted Steer also resumes the model without cancelling that work. Pi's native recovery takes precedence; a terminal model error stops outstanding commands before settlement. An older `background-tools` release that does not participate can still delay results by joining all commands.
 
-Managed hosts must pair native `abort` with an RPC wake command that calls the coordinator's `cancel()` before stopping, replacing, or quitting a parked session. Send the wake command without waiting for the abort acknowledgement: Pi waits for idle before acknowledging abort or emitting shutdown. This does not change standalone RPC batching or interactive task behavior.
+For first-result delivery in mixed chats, update both Subfleet and `background-tools` to compatible versions before starting a new chat. Standalone RPC and interactive sessions do not require a paired update.
+
+When stopping, replacing, or quitting a parked session, managed hosts must send native `abort` first, then immediately send the private wake command that calls the coordinator's `cancel()`, without awaiting the abort acknowledgement. Pi waits for idle before acknowledging abort or emitting shutdown.
 
 For integrations, `bun run build:rpc-coordinator --out <path>` writes a self-contained ESM coordinator with the MIT notice and source Git revision. Build from the pinned clean source revision when distributing it.
 

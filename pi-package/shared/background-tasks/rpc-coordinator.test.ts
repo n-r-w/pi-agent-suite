@@ -272,7 +272,7 @@ test("silent retirement of the last ticket wakes without requesting inference", 
 });
 
 test("cancellation wins over a concurrent publication and Steer and joins cleanup", async () => {
-	// Arrange
+	// Arrange: keep one cancelled ticket's cleanup blocked while its boundary wakes.
 	const host = fixture();
 	const owner = getOrCreateRpcBackgroundCoordinator(host.api());
 	owner.selectManagedPolicy();
@@ -296,16 +296,17 @@ test("cancellation wins over a concurrent publication and Steer and joins cleanu
 	owner.cancel();
 	owner.cancel();
 	let finished = false;
-	parked.then(() => {
+	const boundaryResult = parked.then((result) => {
 		finished = true;
+		return result;
 	});
-	await Promise.resolve();
+	await new Promise<void>((resolve) => setImmediate(resolve));
 	// Assert
 	expect(finished).toBe(false);
 	expect(cancels).toBe(1);
 	expect(pending.signal.aborted).toBe(true);
 	cleanup.resolve();
-	expect(await parked).toEqual([]);
+	expect(await boundaryResult).toEqual([]);
 	await host.emit("agent_settled", { aborted: true });
 	await host.start();
 	pending.publish(draft("stale"));
@@ -333,7 +334,7 @@ test("fatal delivery aborts Pi and surfaces the original cause only once", async
 });
 
 test("shutdown wakes and joins a parked request and invalidates its source", async () => {
-	// Arrange
+	// Arrange: park the request with cleanup that cannot finish on its own.
 	const host = fixture();
 	const owner = getOrCreateRpcBackgroundCoordinator(host.api());
 	owner.selectManagedPolicy();
@@ -345,13 +346,13 @@ test("shutdown wakes and joins a parked request and invalidates its source", asy
 	);
 	const parked = host.emit("agent_before_settle", boundary());
 	// Act
-	let done = false;
+	let shutdownDone = false;
 	const shutdown = host.emit("session_shutdown").then(() => {
-		done = true;
+		shutdownDone = true;
 	});
-	await Promise.resolve();
+	await new Promise<void>((resolve) => setImmediate(resolve));
 	// Assert
-	expect(done).toBe(false);
+	expect(shutdownDone).toBe(false);
 	expect(ticket.signal.aborted).toBe(true);
 	expect(source.open("next", {})).toBeUndefined();
 	expect(getOrCreateRpcBackgroundCoordinator(host.api())).not.toBe(owner);
@@ -423,7 +424,7 @@ test("active fatal delivery aborts Pi and sibling work before settlement, preser
 });
 
 test("terminal model failure cancels and joins commands only after the recovery boundary", async () => {
-	// Arrange
+	// Arrange: hold command cleanup past the terminal-error recovery boundary.
 	const host = fixture();
 	const owner = getOrCreateRpcBackgroundCoordinator(host.api());
 	owner.selectManagedPolicy();
@@ -438,9 +439,14 @@ test("terminal model failure cancels and joins commands only after the recovery 
 	});
 	await host.emit("agent_before_settle", boundary({ outcome: "error" }));
 	expect(ticket.signal.aborted).toBe(false);
-	const settling = host.emit("agent_settled", { aborted: false });
+	let settled = false;
+	const settling = host.emit("agent_settled", { aborted: false }).then(() => {
+		settled = true;
+	});
+	await new Promise<void>((resolve) => setImmediate(resolve));
 	// Assert
 	expect(ticket.signal.aborted).toBe(true);
+	expect(settled).toBe(false);
 	cleanup.resolve();
 	await settling;
 });

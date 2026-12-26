@@ -2,10 +2,13 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+	fixtureGitRevision,
+	gitRevisionEnvironment,
+} from "../test/support/git-revision-fixture.ts";
 import { createTempDir } from "../test/support/temp-dir.ts";
 
-/** Generated revision metadata and forbidden runtime dependencies. */
-const gitRevision = /Source git revision: [a-f0-9]{40}/;
+/** Matches forbidden runtime dependencies. */
 const runtimeImport = /^\s*import\b|\bimport\s*\(|\brequire\s*\(/m;
 
 /** Exercises the public API from Node using only host primitives. */
@@ -36,16 +39,17 @@ assert.notEqual(getOrCreateRpcBackgroundCoordinator(host), owner);
 `;
 
 test("builds reproducible, import-free ESM that runs outside the Pi package", () => {
-	// Arrange
+	// Arrange: build twice using the same known Git revision.
 	const temp = createTempDir("rpc-coordinator-artifact-");
 	const repository = join(import.meta.dir, "..");
-	const build = (path: string) =>
-		spawnSync(
-			process.execPath,
-			["run", "scripts/build-rpc-coordinator.ts", "--out", path],
-			{ cwd: repository, encoding: "utf8" },
-		);
 	try {
+		const env = gitRevisionEnvironment(temp.path);
+		const build = (path: string) =>
+			spawnSync(
+				process.execPath,
+				["run", "scripts/build-rpc-coordinator.ts", "--out", path],
+				{ cwd: repository, encoding: "utf8", env },
+			);
 		const path = join(temp.path, "standalone.js");
 		const otherPath = join(temp.path, "second.mjs");
 		// Act
@@ -63,7 +67,7 @@ test("builds reproducible, import-free ESM that runs outside the Pi package", ()
 		expect(output).toContain(
 			readFileSync(join(repository, "LICENSE"), "utf8").trim(),
 		);
-		expect(output).toMatch(gitRevision);
+		expect(output).toContain(`\nSource git revision: ${fixtureGitRevision}\n`);
 		expect(output).not.toMatch(runtimeImport);
 		expect(node.stderr).toBe("");
 		expect(node.status).toBe(0);

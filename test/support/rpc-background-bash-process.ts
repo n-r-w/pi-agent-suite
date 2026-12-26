@@ -11,6 +11,7 @@ import type {
 import type { RpcBackgroundSnapshot } from "../../pi-package/shared/background-tasks/rpc-contracts.ts";
 import { withChildAgentProcessMarker } from "../../pi-package/shared/child-agent-environment";
 import type { RpcBackgroundModelTurn } from "../fixtures/rpc-background-bash-provider.ts";
+import { gitRevisionEnvironment } from "./git-revision-fixture";
 import { waitForPolicy } from "./native-mcp-policy-process";
 import { createTempDir } from "./temp-dir";
 
@@ -319,7 +320,12 @@ function prepareManagedFixture(
 			"--out",
 			artifact,
 		],
-		{ cwd: repository, stdout: "pipe", stderr: "pipe" },
+		{
+			cwd: repository,
+			env: gitRevisionEnvironment(directory),
+			stdout: "pipe",
+			stderr: "pipe",
+		},
 	);
 	if (result.exitCode !== 0) {
 		throw new Error(result.stderr.toString());
