@@ -118,7 +118,7 @@ class SessionCoordinator implements RpcBackgroundCoordinator {
 				this.request ??= new RpcBackgroundRequest((snapshot) =>
 					this.publish(snapshot),
 				);
-				this.request.startRun(ctx.signal);
+				this.request.startRun(ctx.signal, () => ctx.abort());
 			}),
 			pi.on("turn_end", (event, ctx) => this.onTurnEnd(event, ctx)),
 			pi.on("agent_end", (event) => this.onRunEnd(event)),
@@ -197,16 +197,8 @@ class SessionCoordinator implements RpcBackgroundCoordinator {
 			request.cancel();
 		}
 		await request.waitUntil(
-			() =>
-				!request.hasPending ||
-				request.cancelled ||
-				request.failure !== undefined,
-			() => {
-				if (request.failure) {
-					request.cancel();
-				}
-				return request.join();
-			},
+			() => !request.hasPending || request.cancelled,
+			() => request.join(),
 		);
 	}
 
@@ -223,12 +215,11 @@ class SessionCoordinator implements RpcBackgroundCoordinator {
 			event.outcome === "completed" &&
 			(!this.managed ||
 				(request.outcome !== "error" && request.outcome !== "aborted"));
-		const resume = () => this.finishBoundary(request, event, ctx, canDeliver);
+		const resume = () => this.finishBoundary(request, event, canDeliver);
 		if (this.managed && canDeliver && !event.continue) {
 			return request.waitUntil(
 				() =>
 					request.cancelled ||
-					request.failure !== undefined ||
 					request.hasReady ||
 					!request.hasPending ||
 					ctx.hasPendingMessages(),
@@ -243,14 +234,9 @@ class SessionCoordinator implements RpcBackgroundCoordinator {
 	private async finishBoundary(
 		request: RpcBackgroundRequest,
 		event: AgentBeforeSettleEvent,
-		ctx: ExtensionContext,
 		canDeliver: boolean,
 	): Promise<BoundaryResult | undefined> {
-		if (request.cancelled || request.failure) {
-			if (request.failure && !request.cancelled) {
-				ctx.abort();
-			}
-			request.cancel();
+		if (request.cancelled) {
 			await request.join();
 			request.reportFailure();
 			return undefined;

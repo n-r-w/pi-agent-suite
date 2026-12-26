@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import { BACKGROUND_TASK_RESULT_CUSTOM_TYPE } from "../../pi-package/shared/background-tasks/contracts";
+import { FIXTURE_DELIVERY_FAILURE } from "../fixtures/rpc-background-managed";
 import { alive, startProbe } from "../support/rpc-background-bash-process";
 
 /** A gate that cannot hang the old synchronous tool, even if the test stops driving it. */
@@ -301,6 +302,50 @@ test("managed RPC terminal model failure stops the shell before settlement", asy
 		expect(probe.expired("slow")).toBe(false);
 		expect(probe.progress().some(({ waiting }) => waiting)).toBe(false);
 		expect(probe.outcomes()).toEqual([[], []]);
+	} finally {
+		await probe.close();
+	}
+}, 25_000);
+
+test("managed RPC fatal delivery during tool execution interrupts Pi and reaps the sibling shell", async () => {
+	// Arrange: the extension holds tool execution open until the shell has started.
+	const probe = startProbe(false, [[check("slow")], []], "after", true);
+	try {
+		await probe.request({ type: "prompt", message: "Run the fixture" });
+		const pid = await probe.waitForStart("slow");
+		expect(pid !== null && alive(pid)).toBe(true);
+		// Act: trigger failure without releasing the command's shell gate or sending native abort.
+		await probe.request({
+			type: "prompt",
+			message: "/rpc-fixture-fail-delivery",
+		});
+		const settled = await probe.waitForSettlement(1);
+		// Assert: the SDK signal was already aborted when fail() returned in the tool handler.
+		expect(probe.outcomes()).toEqual([[]]);
+		expect(probe.records).toContainEqual(
+			expect.objectContaining({
+				type: "extension_ui_request",
+				method: "notify",
+				message: JSON.stringify({ kind: "fixture-fatal", nativeAborted: true }),
+			}),
+		);
+		expect(settled.aborted).toBe(true);
+		expect(pid !== null && !alive(pid)).toBe(true);
+		expect(probe.expired("slow")).toBe(false);
+		const errors = probe.records.filter(
+			({ type }) => type === "extension_error",
+		);
+		expect(errors).toHaveLength(1);
+		const error = errors[0];
+		expect(error).toMatchObject({
+			event: "agent_settled",
+			error: FIXTURE_DELIVERY_FAILURE,
+		});
+		if (error) {
+			expect(probe.records.indexOf(error)).toBeLessThan(
+				probe.records.indexOf(settled),
+			);
+		}
 	} finally {
 		await probe.close();
 	}

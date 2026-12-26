@@ -30,7 +30,7 @@ export class RpcBackgroundRequest {
 	/** Latest low-level run's final outcome; reset when Pi continues. */
 	outcome: AgentActivityOutcome | undefined;
 	/** The first fatal fault supersedes any buffered work. */
-	failure: DeliveryFailure | undefined;
+	private failure: DeliveryFailure | undefined;
 	/** Stable across run signals; aborted only when the request closes. */
 	private readonly cancellation = new AbortController();
 	/** One identity per pending category/key pair. */
@@ -46,6 +46,8 @@ export class RpcBackgroundRequest {
 	private wake: (() => void) | undefined;
 	/** Latest live Pi signal; distinct from cancellation of the entire request. */
 	private runSignal: AbortSignal | undefined;
+	/** Initiates native Pi cancellation without waiting for idle. */
+	private abortNative: (() => void) | undefined;
 	/** Detaches the old signal before a low-level continuation. */
 	private unbind: (() => void) | undefined;
 	/** Whether the current low-level run still admits tools. */
@@ -82,9 +84,10 @@ export class RpcBackgroundRequest {
 	}
 
 	/** Updates only the low-level binding; prior work still belongs to this request. */
-	startRun(signal: AbortSignal | undefined): void {
+	startRun(signal: AbortSignal | undefined, abortNative: () => void): void {
 		this.unbind?.();
 		this.runSignal = signal;
+		this.abortNative = abortNative;
 		this.outcome = undefined;
 		this.accepting = true;
 		if (signal) {
@@ -123,12 +126,18 @@ export class RpcBackgroundRequest {
 			return undefined;
 		}
 		const record = { hooks };
-		const finish = (apply?: () => void) => {
-			if (this.cancelled || this.failure || pool.get(key) !== record) {
+		const take = () =>
+			!this.cancelled &&
+			!this.failure &&
+			pool.get(key) === record &&
+			pool.delete(key);
+		const finish = (draft?: CustomMessageEntryDraft) => {
+			if (!take()) {
 				return;
 			}
-			pool.delete(key);
-			apply?.();
+			if (draft) {
+				this.ready.push(draft);
+			}
 			this.joinCleanup(record);
 			this.wake?.();
 			this.notify(this.snapshot());
@@ -137,9 +146,13 @@ export class RpcBackgroundRequest {
 		this.notify(this.snapshot());
 		return {
 			signal: this.cancellation.signal,
-			publish: (draft) => finish(() => this.ready.push(draft)),
+			publish: finish,
 			retire: () => finish(),
-			fail: (cause) => finish(() => this.fail(cause)),
+			fail: (cause) => {
+				if (take()) {
+					this.fail(cause, record);
+				}
+			},
 		};
 	}
 
@@ -239,10 +252,22 @@ export class RpcBackgroundRequest {
 		}
 	}
 
-	/** Wakes on a source failure, keeping the first cause. */
-	private fail(cause: unknown): void {
-		this.failure ??= { cause, reported: false };
-		this.wake?.();
+	/** Interrupts Pi independently of error reporting at an awaited boundary. */
+	private fail(cause: unknown, ticket?: PendingTicket): void {
+		if (this.failure) {
+			return;
+		}
+		// Claim the cause and native abort before source cleanup can re-enter cancellation.
+		this.failure = { cause, reported: false };
+		const abortNative = this.cancelled ? undefined : this.abortNative;
+		if (ticket) {
+			this.joinCleanup(ticket);
+		}
+		try {
+			this.cancel();
+		} finally {
+			abortNative?.();
+		}
 	}
 
 	/** Keeps cleanup observable without retaining already completed task resources. */

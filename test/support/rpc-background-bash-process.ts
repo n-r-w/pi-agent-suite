@@ -98,10 +98,24 @@ function spawnPi(
 	);
 }
 
+/** Error emitted by the Pi RPC host for a failed extension lifecycle handler. */
+interface RpcExtensionErrorRecord {
+	/** Wire discriminant for the host's extension diagnostic. */
+	readonly type: "extension_error";
+	/** Pi lifecycle event during which the error was reported. */
+	readonly event: string;
+	/** Original diagnostic reported through the lifecycle handler. */
+	readonly error: string;
+}
+
 /** Collects wire records split on LF, including records that straddle stream chunks. */
 function collectRecords(stdout: ChildProcessWithoutNullStreams["stdout"]) {
-	const records: (AgentSessionEvent | RpcResponse | RpcExtensionUIRequest)[] =
-		[];
+	const records: (
+		| AgentSessionEvent
+		| RpcResponse
+		| RpcExtensionUIRequest
+		| RpcExtensionErrorRecord
+	)[] = [];
 	let remainder = "";
 	stdout.setEncoding("utf8").on("data", (text: string) => {
 		const lines = (remainder + text).split("\n");
@@ -292,7 +306,10 @@ function observe(
 }
 
 /** Loads the standalone artifact separately from the package copy, as Subfleet does. */
-function prepareManagedFixture(directory: string): void {
+function prepareManagedFixture(
+	directory: string,
+	failDuringTool: boolean,
+): void {
 	const artifact = join(directory, "rpc-coordinator.mjs");
 	const result = Bun.spawnSync(
 		[
@@ -310,7 +327,7 @@ function prepareManagedFixture(directory: string): void {
 	const fixture = join(repository, "test/fixtures/rpc-background-managed.ts");
 	writeFileSync(
 		join(directory, "managed-fixture.ts"),
-		`import { registerManagedRpcFixture } from ${JSON.stringify(fixture)};\nimport { getOrCreateRpcBackgroundCoordinator } from "./rpc-coordinator.mjs";\nexport default (pi) => registerManagedRpcFixture(pi, getOrCreateRpcBackgroundCoordinator);`,
+		`import { registerManagedRpcFixture } from ${JSON.stringify(fixture)};\nimport { getOrCreateRpcBackgroundCoordinator } from "./rpc-coordinator.mjs";\nexport default (pi) => registerManagedRpcFixture(pi, getOrCreateRpcBackgroundCoordinator, ${failDuringTool});`,
 	);
 	mkdirSync(join(directory, "agent"));
 	writeFileSync(
@@ -326,6 +343,7 @@ export function startProbe(
 	child: boolean,
 	plan: RpcBackgroundModelTurn[],
 	managed?: ManagedOrder,
+	failDuringTool = false,
 ) {
 	const temp = createTempDir("rpc-background-bash-");
 	const file = (name: string) => join(temp.path, name);
@@ -338,7 +356,7 @@ export function startProbe(
 	const rpc = (() => {
 		try {
 			if (managed) {
-				prepareManagedFixture(temp.path);
+				prepareManagedFixture(temp.path, failDuringTool);
 			}
 			return connect(spawnPi(temp.path, child, managed));
 		} catch (error) {
@@ -349,6 +367,7 @@ export function startProbe(
 	return {
 		...observe(temp.path, rpc),
 		request: rpc.request,
+		records: rpc.records,
 		release,
 		expired: (id: string) => existsSync(file(`${id}.expired`)),
 		async close() {

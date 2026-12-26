@@ -324,6 +324,7 @@ test("fatal delivery aborts Pi and surfaces the original cause only once", async
 	const parked = host.emit("agent_before_settle", boundary());
 	ticket.fail(cause);
 	// Assert
+	expect(host.aborts()).toBe(1);
 	await expect(parked).rejects.toBe(cause);
 	expect(host.aborts()).toBe(1);
 	await expect(host.emit("agent_settled", { aborted: true })).resolves.toEqual(
@@ -377,22 +378,48 @@ test("host cancellation latches before the boundary and discards buffered data",
 	).toEqual([]);
 });
 
-test("settlement reports a fatal cause when Pi skips pre-settlement", async () => {
+test("active fatal delivery aborts Pi and sibling work before settlement, preserving the first error", async () => {
 	// Arrange
 	const host = fixture();
 	const owner = getOrCreateRpcBackgroundCoordinator(host.api());
 	owner.selectManagedPolicy();
 	await host.start();
-	const ticket = required(owner.attach("subagent").open("one", {}));
+	const cleanup = Promise.withResolvers<void>();
 	const cause = new Error("test delivery failure");
-	// Act and assert
-	ticket.fail(cause);
-	await expect(host.emit("agent_settled", { aborted: true })).rejects.toBe(
-		cause,
+	const secondary = new Error("test cancellation cleanup failure");
+	const sibling = required(
+		owner.attach("command").open("shell", {
+			onCancel: () => {
+				throw secondary;
+			},
+		}),
 	);
+	const ticket = required(
+		owner.attach("subagent").open("one", {
+			cleanup: () => cleanup.promise,
+		}),
+	);
+	// Act: fail during the active run; Pi skips the pre-settlement hook.
+	ticket.fail(cause);
+	sibling.fail(secondary);
+	// Assert: abort was synchronous, but the original failure waits for cleanup.
+	expect(host.aborts()).toBe(1);
+	expect(sibling.signal.aborted).toBe(true);
+	let reported = false;
+	const settling = host
+		.emit("agent_settled", { aborted: true })
+		.catch((error: unknown) => {
+			reported = true;
+			return error;
+		});
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	expect(reported).toBe(false);
+	cleanup.reject(secondary);
+	await expect(settling).resolves.toBe(cause);
 	await expect(host.emit("agent_settled", { aborted: true })).resolves.toEqual(
 		[],
 	);
+	expect(host.aborts()).toBe(1);
 });
 
 test("terminal model failure cancels and joins commands only after the recovery boundary", async () => {
