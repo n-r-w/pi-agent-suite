@@ -1,10 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [2.27.0] - 2026-12-26
 
 ### Added
 
-- Compatible Subfleet managed Pi chats can resume on the first background command or subagent result without waiting for slower work. To use this in mixed chats, update both Subfleet and `background-tools` before starting a new chat. Standalone RPC Bash still batches results at the end of the run and does not require a paired update.
+- Compatible [Subfleet](https://github.com/n-r-w/subfleet) managed Pi chats can resume on the first background command or subagent result without waiting for slower work. To use this in mixed chats, update both [Subfleet](https://github.com/n-r-w/subfleet) and `background-tools` before starting a new chat. Standalone RPC Bash still batches results at the end of the run and does not require a paired update.
+
+### Changed
+
+- Require Pi 1.12.0. Update Pi before installing this version.
 
 ## [2.26.1] - 2026-12-25
 
